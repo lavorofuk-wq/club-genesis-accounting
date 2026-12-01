@@ -308,7 +308,7 @@ describe("キャストデータ入力から全帳票への統合", () => {
 
 
 describe("統一送迎の帳票整合", () => {
-  it.each([1000, 0])("旧日次と追加送迎を同日の%i円へ変更し、控除・売上表・収支表へ一度だけ反映する", (editedAmount) => {
+  it.each([1000, 0, 2500, 3000, 4500])("旧日次と追加送迎を同日の%i円へ変更し、控除・売上表・収支表へ一度だけ反映する", (editedAmount) => {
     const input = featureInput(90000);
     const original = structuredClone(input.data);
     const castId = input.results.castRewards[0].id;
@@ -328,5 +328,19 @@ describe("統一送迎の帳票整合", () => {
     expect(sheet.getCell("X4").value).toBe(500);
     expect(sheet.getCell("X6").value).toBe(editedAmount);
     expect(sheet.getCell("X34").value).toEqual({ formula: "SUM(X3:X33)", result: 500 + editedAmount });
+    const snapshot = buildMonthlySnapshot(input.month, 1, "c".repeat(64), input.adjustments, results, input.closings, "op", "2026-10-01T00:00:00Z");
+    const saved = normalizeMonthlyAccountingSnapshot(JSON.parse(JSON.stringify(snapshot)), input.month, 1);
+    expect(saved).toBeDefined();
+    expect(saved!.castRewards).toEqual(results.castRewards);
+    expect(saved!.castSalesReports).toEqual(results.castSalesReports);
+    expect(saved!.driverPayroll).toEqual(input.results.driverPayroll);
+    const exported = { ...input, results: saved!, snapshot: saved! };
+    const savedSheet = createCastSalesWorkbook(saved!, input.month, "確定").worksheets[0];
+    expect(savedSheet.getCell("X6").value).toBe(editedAmount);
+    expect(savedSheet.getCell("X34").value).toEqual({ formula: "SUM(X3:X33)", result: 500 + editedAmount });
+    expect(buildBalanceExportReport(exported).castTransport).toBe(500 + editedAmount);
+    expect(buildCastReceiptSheets(saved!.castRewards, input.month)[0].statementCells.F21).toBe(500 + editedAmount);
+    expect(() => buildCastStatementSheets(saved!.castRewards, saved!.castSalesReports, input.month)).not.toThrow();
+    expect(() => validateExpenseExport(exported)).not.toThrow();
   });
 });

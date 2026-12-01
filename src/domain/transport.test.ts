@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { calculateCastRewards, calculateCastSalesReports, calculateDriverPayroll, type CastAccountingInput, type CastRecord, type DailyCast, type DailyClosing, type MonthlyAdjustments, type WorkspaceData } from "./gms";
-import { applyTransport, normalizeTransportMonth, normalizeTransportSettings, transportAttendance, transportCastDays, transportUnresolvedLegacyInputs, type CastTransportDay } from "./transport";
+import { applyTransport, isCastTransportAmount, normalizeTransportMonth, normalizeTransportSettings, transportAttendance, transportCastDays, transportUnresolvedLegacyInputs, type CastTransportDay } from "./transport";
 
 const month = "2026-09";
 const cast: CastRecord = { id: "cast-1", name: "花子", legalName: "花子", status: "active", hourlyRates: { [month]: 3000 }, note: "", createdAt: "2026-09-01T00:00:00Z", updatedAt: "2026-09-01T00:00:00Z" };
@@ -35,6 +35,26 @@ function reward(data: WorkspaceData, settings = data.adjustments[0]) {
 }
 
 describe("送迎の保存形式と出勤日", () => {
+  it("キャストは500円単位の自由金額を最大4種類登録し、保存済み設定を変更しない", () => {
+    const source = { revision: 2, castRegistrations: { [cast.id]: { amounts: { 0: 4500, 1: 500, 2: 2500, 3: 3000 } } }, remoteAmounts: [500, 2000] };
+    const original = structuredClone(source);
+    expect(normalizeTransportSettings(source)).toEqual({ revision: 2,
+      castRegistrations: { [cast.id]: { amounts: [500, 2500, 3000, 4500] } }, remoteAmounts: [500, 2000] });
+    expect(source).toEqual(original);
+    for (const invalid of [[], [500, 500], [0], [-500], [2501], [500.5], [Infinity], [Number.MAX_SAFE_INTEGER + 1], [500, 1000, 1500, 2000, 2500]]) {
+      expect(() => normalizeTransportSettings({ castRegistrations: { [cast.id]: { amounts: invalid } } })).toThrow();
+    }
+  });
+  it("キャストだけ自由金額を許可し、ドライバーは既存4候補に限定する", () => {
+    for (const value of [2500, 3000, 4500, Math.floor(Number.MAX_SAFE_INTEGER / 500) * 500]) {
+      expect(isCastTransportAmount(value)).toBe(true);
+      expect(normalizeTransportMonth({ casts: { [cast.id]: { [`${month}-02`]: record(value) } } }).casts[cast.id][`${month}-02`].amount).toBe(value);
+      expect(() => normalizeTransportSettings({ remoteAmounts: [value] })).toThrow();
+      expect(() => normalizeTransportMonth({ drivers: { "driver-1": { [`${month}-02`]: { attendanceClosingId: "closing-02", attendanceIndex: 0, entries: { one: value } } } } })).toThrow();
+    }
+    for (const value of [0, -500, 500.5, 2501, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "2500", undefined]) expect(isCastTransportAmount(value)).toBe(false);
+    expect(normalizeTransportSettings({ remoteAmounts: [500, 1000, 1500, 2000] }).remoteAmounts).toEqual([500, 1000, 1500, 2000]);
+  });
   it("Firebaseの空map・配列表現を復元する", () => {
     expect(normalizeTransportSettings(null)).toEqual({ revision: 0, castRegistrations: {}, remoteAmounts: [] });
     expect(normalizeTransportSettings({ revision: 2, castRegistrations: { [cast.id]: { amounts: { 0: 1500, 1: 500 } } }, remoteAmounts: [500, null, 2000] }))
