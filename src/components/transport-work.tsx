@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { User } from "firebase/auth";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
-import { TRANSPORT_AMOUNTS, normalizeTransportMonth, normalizeTransportSettings, transportAttendance, transportCastDays, transportUnresolvedLegacyInputs, type TransportSettings } from "@/domain/transport";
+import { TRANSPORT_AMOUNTS, isCastTransportAmount, normalizeTransportMonth, normalizeTransportSettings, transportAttendance, transportCastDays, transportUnresolvedLegacyInputs, type TransportSettings } from "@/domain/transport";
 import { saveCastTransportDay, saveDriverTransportDay, saveTransportSettings } from "@/lib/firebase/repository";
 import { secureRandomUUID } from "@/lib/crypto-compat";
 import { Card, Field, StatusPill, currentMonth, yen } from "./ui";
@@ -11,7 +11,7 @@ import { useRecoverableState, useUpdateDraftBusy } from "./update-drafts";
 
 type Props = { data: AccountingWorkspaceData; user: User; busy: boolean; run: (action: () => Promise<unknown>, message: string, workMonth?: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void; onScopeChange?: (month: string) => void };
 type PersonKind = "cast" | "driver";
-type SettingsPanel = { type: "register" | "castInfo" | "remoteSettings"; id: string; amounts: number[]; original: number[]; revision: number; context: string };
+type SettingsPanel = { type: "register" | "castInfo" | "remoteSettings"; id: string; amounts: number[]; original: number[]; revision: number; context: string; customAmount?: string; customChoices?: number[] };
 type CalendarPanel = { type: "calendar"; kind: PersonKind; id: string; date: string; amount: number | null; originalAmount: number | null; entries: Record<string, number>; originalEntries: Record<string, number>; hadRecord: boolean; revision: number; context: string };
 type Panel = SettingsPanel | CalendarPanel | { type: "castMenu"; id: string };
 type Confirmation = { type: "discard"; panel: Panel | null; month?: string } | { type: "blocked" } | { type: "deleteRegistration"; id: string } | { type: "deleteDay" };
@@ -29,7 +29,8 @@ const sameEntries = (left: Record<string, number>, right: Record<string, number>
 export function transportPanelDirty(panel: Panel | null) {
   if (!panel || panel.type === "castMenu") return false;
   if (panel.type === "calendar") return panel.amount !== panel.originalAmount || !sameEntries(panel.entries, panel.originalEntries);
-  return !sameAmounts(panel.amounts, panel.original) || (panel.type === "register" && Boolean(panel.id));
+  return !sameAmounts(panel.amounts, panel.original) || (panel.type === "register" && Boolean(panel.id))
+    || (panel.type !== "remoteSettings" && Boolean(panel.customAmount));
 }
 export function shiftTransportMonth(month: string, direction: number) {
   const [year, value] = month.split("-").map(Number);
@@ -70,7 +71,7 @@ export function TransportAmountChoices({ amounts = [...TRANSPORT_AMOUNTS], selec
   amounts?: number[]; selected: number[]; multiple?: boolean; disabled: boolean; onSelect: (amount: number) => void;
 }) {
   return <div className="transport-amounts" role="group" aria-label={multiple ? "利用する金額（複数選択可）" : "送迎金額"}>{amounts.map((amount) =>
-    <button type="button" key={amount} className={"transport-amount" + (selected.includes(amount) ? " is-selected" : "")} aria-pressed={selected.includes(amount)} disabled={disabled}
+    <button type="button" key={amount} className={"transport-amount" + (selected.includes(amount) ? " is-selected" : "")} style={{ overflowWrap: "anywhere" }} aria-pressed={selected.includes(amount)} disabled={disabled}
       onClick={() => { if (!disabled) onSelect(amount); }}>{yen.format(amount)}{multiple && selected.includes(amount) && <span aria-hidden="true"> ✓</span>}</button>)}</div>;
 }
 
@@ -139,6 +140,7 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
     ? Object.fromEntries(castDays.filter((day) => day.hasRecord).map((day) => [day.businessDate, { amount: day.amount }]))
     : Object.fromEntries(Object.entries(driverDays).filter(([, row]) => Object.keys(row.entries).length).map(([date, row]) => [date, { amount: Object.values(row.entries).reduce((sum, amount) => sum + amount, 0), count: Object.keys(row.entries).length }]));
   const candidateAmounts: number[] = panel?.type === "calendar" && panel.kind === "cast" ? settings.castRegistrations[panel.id]?.amounts || [...TRANSPORT_AMOUNTS] : settings.remoteAmounts;
+  const settingsDisabled = disabled || stale || (panel?.type === "castInfo" && !activeCasts.some((cast) => cast.id === panel.id));
   const calendarCanEdit = panel?.type === "calendar" && (panel.kind === "driver" ? data.drivers.some((driver) => driver.id === panel.id) : activeCasts.some((cast) => cast.id === panel.id));
   const selectedAttended = panel?.type === "calendar" && attendance.includes(panel.date);
   const currentAttendance = panel?.type === "calendar" ? attendanceRows.find((row) => row.businessDate === panel.date) : undefined;
@@ -187,7 +189,8 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
     } finally { savingRef.current = false; setSaving(false); }
   };
   const saveSettings = () => {
-    if (!panel || panel.type === "calendar" || panel.type === "castMenu" || !panel.amounts.length || stale || disabled) return;
+    if (!panel || panel.type === "calendar" || panel.type === "castMenu" || !panel.amounts.length || settingsDisabled) return;
+    if (panel.type !== "remoteSettings" && panel.customAmount) { setError("自由入力の金額は「金額を追加」を押してから保存してください。不要な場合は入力欄を空にしてください。"); return; }
     const next: TransportSettings = { ...settings, revision: panel.revision, castRegistrations: { ...settings.castRegistrations } };
     if (panel.type === "remoteSettings") next.remoteAmounts = [...panel.amounts];
     else { if (!activeCasts.some((cast) => cast.id === panel.id)) return; next.castRegistrations[panel.id] = { amounts: [...panel.amounts] }; }
@@ -223,8 +226,22 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
     void perform(() => saveTransportSettings({ ...settings, revision: panel.revision, castRegistrations: registrations }, month, user), "キャスト送迎の登録を削除しました。", null);
   };
   const toggleAmount = (amount: number) => {
-    if (!panel || panel.type === "calendar" || panel.type === "castMenu" || disabled || stale) return;
+    if (!panel || panel.type === "calendar" || panel.type === "castMenu" || settingsDisabled) return;
+    if (panel.type === "remoteSettings" ? !(TRANSPORT_AMOUNTS as readonly number[]).includes(amount) : !isCastTransportAmount(amount)) return;
+    if (!panel.amounts.includes(amount) && panel.amounts.length >= 4) { setError("送迎金額は最大4種類です。選択済みの金額を解除してから追加してください。"); return; }
+    setError("");
     setPanel({ ...panel, amounts: panel.amounts.includes(amount) ? panel.amounts.filter((value) => value !== amount) : [...panel.amounts, amount].sort((a, b) => a - b) });
+  };
+  const addCustomAmount = () => {
+    if (!panel || (panel.type !== "register" && panel.type !== "castInfo") || settingsDisabled) return;
+    const value = panel.customAmount?.trim() || "";
+    const amount = Number(value);
+    if (!value || !isCastTransportAmount(amount)) { setError("送迎金額は500円以上・500円単位の処理可能な金額で入力してください。"); return; }
+    if (panel.amounts.includes(amount)) { setError("この金額は選択済みです。"); return; }
+    if (panel.amounts.length >= 4) { setError("送迎金額は最大4種類です。選択済みの金額を解除してから追加してください。"); return; }
+    setError("");
+    setPanel({ ...panel, amounts: [...panel.amounts, amount].sort((a, b) => a - b), customAmount: "",
+      customChoices: [...new Set([...(panel.customChoices || []), amount])] });
   };
   const monthNavigation = <div className="transport-month-control"><button type="button" className="button secondary" aria-label="前の月" disabled={waiting} onClick={() => changeMonth(shiftTransportMonth(month, -1))}>‹</button><Field label="対象月"><input className="input" type="month" value={month} disabled={waiting} onChange={(event) => changeMonth(event.target.value)} /></Field><button type="button" className="button secondary" aria-label="次の月" disabled={waiting} onClick={() => changeMonth(shiftTransportMonth(month, 1))}>›</button></div>;
   const title = confirmation ? confirmation.type === "blocked" ? "送迎登録を削除できません" : confirmation.type === "discard" ? "未保存の入力があります" : "削除の確認"
@@ -263,8 +280,12 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
         {panel?.type === "castMenu" && <div className="transport-menu-actions"><button type="button" className="transport-person" disabled={disabled || (!settings.castRegistrations[panel.id] && !activeCasts.some((cast) => cast.id === panel.id))} onClick={() => openSettings(settings.castRegistrations[panel.id] ? "castInfo" : "register", panel.id)}><strong>{settings.castRegistrations[panel.id] ? "送迎情報編集" : "送迎情報を登録"}</strong><span>候補金額の変更・送迎登録の削除</span></button><button type="button" className="transport-person" disabled={waiting} onClick={() => openCalendar("cast", panel.id)}><strong>送迎記録</strong><span>カレンダーから登録・変更・削除</span></button></div>}
         {panel && (panel.type === "register" || panel.type === "castInfo" || panel.type === "remoteSettings") && <div className="stack">
           {panel.type === "register" && <><Field label="キャストを検索"><input className="input" type="search" value={query} disabled={disabled || stale} placeholder="キャスト名" onChange={(event) => setQuery(event.target.value)} /></Field><div className="transport-cast-picker" role="group" aria-label="送迎を利用する在籍キャスト">{activeCasts.filter((cast) => cast.name.normalize("NFKC").includes(query.normalize("NFKC"))).map((cast) => <button type="button" className={"button secondary" + (panel.id === cast.id ? " is-selected" : "")} aria-pressed={panel.id === cast.id} disabled={disabled || stale || (Boolean(settings.castRegistrations[cast.id]) && panel.id !== cast.id)} key={cast.id} onClick={() => setPanel({ ...panel, id: cast.id })}>{cast.name}{settings.castRegistrations[cast.id] && "（登録済み）"}</button>)}</div>{!activeCasts.length && <p className="muted">登録できる在籍キャストがいません。</p>}</>}
-          <p className="muted compact-text">{panel.type === "remoteSettings" ? "全ドライバー共通で使う金額を選択してください。" : "利用する送迎金額を選択してください。"}複数選択できます。翌月以降も引き継がれます。</p>
-          <TransportAmountChoices selected={panel.amounts} multiple disabled={disabled || stale || (panel.type === "castInfo" && !activeCasts.some((cast) => cast.id === panel.id))} onSelect={toggleAmount} />
+          <p className="muted compact-text">{panel.type === "remoteSettings" ? "全ドライバー共通で使う金額を選択してください。複数選択できます。" : "利用する送迎金額を最大4種類まで選択してください。"}翌月以降も引き継がれます。</p>
+          <TransportAmountChoices amounts={panel.type === "remoteSettings" ? [...TRANSPORT_AMOUNTS] : [...new Set([...TRANSPORT_AMOUNTS, ...panel.original, ...panel.amounts, ...(panel.customChoices || [])])].sort((a, b) => a - b)} selected={panel.amounts} multiple disabled={settingsDisabled} onSelect={toggleAmount} />
+          {panel.type !== "remoteSettings" && <div className="actions" style={{ alignItems: "flex-end" }}>
+            <Field label="金額を自由入力（500円単位）"><input className="input" type="number" inputMode="numeric" min={500} step={500} max={Number.MAX_SAFE_INTEGER} aria-label="自由入力の送迎金額" placeholder="例：2500" value={panel.customAmount || ""} disabled={settingsDisabled} onChange={(event) => { if (!settingsDisabled) { setPanel({ ...panel, customAmount: event.target.value }); setError(""); } }} /></Field>
+            <button type="button" className="button secondary" disabled={settingsDisabled} onClick={addCustomAmount}>金額を追加</button>
+          </div>}
           {panel.type === "castInfo" && !activeCasts.some((cast) => cast.id === panel.id) && <p className="notice">在籍外のため金額は変更できません。対象月に送迎記録がない場合は登録を削除できます。</p>}
           <p className="muted compact-text">候補金額を変更しても、記録済みの金額は変更されません。</p>
           <div className="actions"><button type="button" className="button" disabled={disabled || stale || !panel.amounts.length || (panel.type !== "remoteSettings" && !activeCasts.some((cast) => cast.id === panel.id)) || (panel.type !== "register" && !dirty)} onClick={saveSettings}>設定を保存</button><button type="button" className="button secondary" disabled={waiting} onClick={() => move(panel.type === "castInfo" ? { type: "castMenu", id: panel.id } : null)}>戻る</button>{panel.type === "castInfo" && <button type="button" className="button danger" disabled={disabled || stale} onClick={deleteRegistration}>送迎登録を削除</button>}</div>

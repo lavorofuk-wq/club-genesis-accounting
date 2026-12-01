@@ -67,7 +67,7 @@ import { castAccountingAttendanceSources, castAccountingInputTotals, normalizeCa
 import { castHasApprovedRegularWork, castHasApprovedWork, isCastMonth } from "@/domain/cast-monthly";
 import { buildCastSalesRankingRoster, normalizeCastSalesRankingRoster } from "@/domain/cast-sales-ranking";
 import type { TransportSettings, TransportMonth } from "@/domain/transport";
-import { normalizeTransportSettings, normalizeTransportMonth, transportCastDays, transportAttendance, transportUnresolvedLegacyInputs } from "@/domain/transport";
+import { isCastTransportAmount, normalizeTransportSettings, normalizeTransportMonth, transportCastDays, transportAttendance, transportUnresolvedLegacyInputs } from "@/domain/transport";
 import { beautyAttendance, beautyCastDays, normalizeBeautyMonth } from "@/domain/beauty-allowance";
 import { assertCashLedgerChange, cashDayIssues, cashFundingIssues, cashLedgerIssues, sameCashReconciliation } from "@/domain/cash-funding";
 
@@ -2678,7 +2678,7 @@ async function saveTransportDayUpdate(month: string, kind: "casts" | "drivers", 
 export async function saveCastTransportDay(month: string, castId: string, businessDate: string, amount: number, expectedRevision: number, user: User) {
   await requireUser(user, ["shop", "op"]);
   assertTransportRequest(month, expectedRevision, castId, businessDate);
-  if (amount !== 0 && !transportAmount(amount)) throw new Error("送迎代は500円・1000円・1500円・2000円から選択してください。");
+  if (amount !== 0 && !isCastTransportAmount(amount)) throw new Error("送迎代は500円単位の登録済み金額を選択してください。");
   await assertMonthOpen(month);
   const data = await currentTransportSources(month);
   const previous = data.transportMonths?.[month]?.casts[castId]?.[businessDate];

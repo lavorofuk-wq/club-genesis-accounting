@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import nodeTest from "node:test";
 import ts from "typescript";
@@ -63,10 +64,58 @@ test("CAS・確定月・確定処理ロックをサーバーで検査する", ()
   for (const status of ["closed", "closing"]) { const f = fixture(); f.old[workspaceUnderTest].accountingMonthStates = { [month]: { status } }; assert.equal(allowed(f), false); }
   const f = fixture(); f.old[workspaceUnderTest].accountingFinalizeLock = { expiresAt: now + 10000 }; assert.equal(allowed(f), false);
 });
-test("新規送迎は本人の送信済み出勤と500円刻み4候補だけを受け付ける", () => {
-  for (const patch of [{ amount: 501 }, { amount: 2500 }, { attendanceIndex: 1 }, { attendanceClosingId: "missing" }]) { const f = fixture(); Object.assign(f.day, patch); assert.equal(allowed(f), false); }
+test("新規送迎は本人の送信済み出勤と正の500円単位だけを受け付ける", () => {
+  for (const patch of [{ amount: 501 }, { amount: 2500.5 }, { amount: -500 }, { amount: 9007199254741000 }, { attendanceIndex: 1 }, { attendanceClosingId: "missing" }]) { const f = fixture(); Object.assign(f.day, patch); assert.equal(allowed(f), false); }
   for (const status of ["returned", "withdrawn"]) { const f = fixture(); f.old[workspaceUnderTest].history.daily_20260902.status = status; assert.equal(allowed(f), false); }
   const f = fixture(); f.old[workspaceUnderTest].casts.cast_1.status = "trial"; assert.equal(allowed(f), false);
+});
+
+test("自由金額は500円単位で登録し、重複と5種類目・遠方手当への拡張を拒否する", () => {
+  const f = fixture(), path = workspaceUnderTest + "/config/transportSettings/castRegistrations/cast_1/amounts/0";
+  const rule = settings.castRegistrations.$castId.amounts.$amountIndex[".validate"];
+  for (const value of [500, 2500, 4500, 9007199254740500]) {
+    f.next[workspaceUnderTest].config.transportSettings.castRegistrations.cast_1.amounts = [value];
+    assert.equal(evaluate(rule, f.old, f.next, path), true);
+  }
+  for (const value of [0, -500, 2501, 2500.5, 9007199254741000, "2500"]) {
+    f.next[workspaceUnderTest].config.transportSettings.castRegistrations.cast_1.amounts = [value];
+    assert.equal(evaluate(rule, f.old, f.next, path), false);
+  }
+  f.next[workspaceUnderTest].config.transportSettings.castRegistrations.cast_1.amounts = [2500, 2500];
+  assert.equal(evaluate(rule, f.old, f.next, path), false);
+  f.next[workspaceUnderTest].config.transportSettings.castRegistrations.cast_1.amounts = [500, 1000, 1500, 2000, 2500];
+  assert.equal(evaluate(rule, f.old, f.next, path.slice(0, -1) + "4", { $amountIndex: "4" }), false);
+  f.next[workspaceUnderTest].config.transportSettings.remoteAmounts = [2500];
+  assert.equal(evaluate(settings.remoteAmounts.$amountIndex[".validate"], f.old, f.next,
+    workspaceUnderTest + "/config/transportSettings/remoteAmounts/0"), false);
+});
+
+test("登録済み自由金額の日別保存を許可し、未登録金額・確定月・ドライバーへの転用を拒否する", () => {
+  const f = fixture(); delete f.day.legacyInputIds;
+  f.day.amount = 2500;
+  assert.equal(allowed(f), false);
+  f.old[workspaceUnderTest].config.transportSettings.castRegistrations.cast_1.amounts = [500, 2500];
+  assert.equal(allowed(f), true);
+  f.old[workspaceUnderTest].accountingMonthStates = { [month]: { status: "closed" } };
+  assert.equal(allowed(f), false);
+  const driver = fixture("drivers"); driver.day.entries.first = 2500;
+  assert.equal(allowed(driver), false);
+});
+
+test("自由金額対応で権限・出勤照合・確定保護・遠方手当条件を変更しない", () => {
+  const selected = structuredClone({ settings, months: transport });
+  const registration = selected.settings.castRegistrations.$castId.amounts.$amountIndex;
+  const daily = selected.months.$month.casts.$personId.$date;
+  const customRegistration = "(newData.val() > 0 && newData.val() <= 9007199254740991 && newData.val() % 500 === 0)";
+  const customDaily = "(newData.child('amount').val() > 0 && newData.child('amount').val() <= 9007199254740991 && newData.child('amount').val() % 500 === 0)";
+  assert.equal(registration[".validate"].split(customRegistration).length, 2);
+  assert.equal(daily[".validate"].split(customDaily).length, 2);
+  registration[".validate"] = registration[".validate"].replace(customRegistration,
+    "(newData.val() === 500 || newData.val() === 1000 || newData.val() === 1500 || newData.val() === 2000)");
+  daily[".validate"] = daily[".validate"].replace(customDaily,
+    "(newData.child('amount').val() === 500 || newData.child('amount').val() === 1000 || newData.child('amount').val() === 1500 || newData.child('amount').val() === 2000)");
+  assert.equal(createHash("sha256").update(JSON.stringify(selected)).digest("hex"),
+    "640383bb65fdf44b1167b92e7fb6a5c24dcd31b7e80056f1ebf06e6ba141dcd2");
 });
 test("他人の旧追加入力を送迎日別記録で抑制できない", () => {
   const f = fixture(); f.old[workspaceUnderTest].accountingAdjustments[month].castInputs.legacy_1.castId = "other"; assert.equal(allowed(f), false);

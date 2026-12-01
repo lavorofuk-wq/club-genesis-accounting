@@ -26,7 +26,7 @@ vi.mock("@/domain/transport", async (original) => {
     transportCastDays: (_data: unknown, _month: string, id: string) => hooks.days[id] || [], transportUnresolvedLegacyInputs: (_data: unknown, _month: string, id: string) => hooks.unresolved[id] || [] };
 });
 import { saveCastTransportDay, saveDriverTransportDay, saveTransportSettings } from "@/lib/firebase/repository";
-import { TransportWork, TransportCalendar, TransportAmountChoices, transportCalendarCells, shiftTransportMonth, transportSourceKey } from "./transport-work";
+import { TransportWork, TransportCalendar, TransportAmountChoices, TransportModal, transportCalendarCells, shiftTransportMonth, transportSourceKey, transportPanelDirty } from "./transport-work";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 
 type Element = ReactElement<Record<string, any>>;
@@ -340,5 +340,94 @@ describe("退店キャストの出勤根拠だけの修復", () => {
     const node = render(data, condition === "busy");
     const repair = button(node, "同じ金額で出勤情報を更新");
     expect(repair.props.disabled).toBe(true); repair.props.onClick(); expect(saveCastTransportDay).not.toHaveBeenCalled();
+  });
+});
+
+describe("キャスト送迎の自由金額登録", () => {
+  function openSettings(data: AccountingWorkspaceData) {
+    hooks.drafts.set("store.transport.panel", { type: "castMenu", id: "cast" });
+    find(render(data), (row) => row.type === "button" && text(row.props.children).startsWith("送迎情報編集")).props.onClick();
+  }
+  const customInput = (node: ReactNode) => find(node, (row) => row.type === "input" && row.props["aria-label"] === "自由入力の送迎金額");
+  function enterAmount(data: AccountingWorkspaceData, value: string) { customInput(render(data)).props.onChange({ target: { value } }); }
+
+  it("従来の選択肢を残して2500円を登録し、遠方手当と保存済み日別記録を維持する", async () => {
+    const data = fixture(); const before = structuredClone(data);
+    button(render(data), "キャスト送迎登録").props.onClick();
+    button(render(data), "旧記録あり").props.onClick();
+    chooseAmount(data, 500); enterAmount(data, "2500"); button(render(data), "金額を追加").props.onClick();
+    expect(component(render(data), TransportAmountChoices).props.amounts).toEqual([500, 1000, 1500, 2000, 2500]);
+    expect(panel()?.amounts).toEqual([500, 2500]); expect(panel()?.customAmount).toBe("");
+    button(render(data), "設定を保存").props.onClick();
+    await vi.waitFor(() => expect(saveTransportSettings).toHaveBeenCalledExactlyOnceWith({ revision: 4,
+      castRegistrations: { cast: { amounts: [500, 1000] }, legacy: { amounts: [500, 2500] } }, remoteAmounts: [500, 1500],
+    }, month, user));
+    expect(data).toEqual(before);
+  });
+  it("登録済み・追加直後のカスタム金額を解除して再選択できる", () => {
+    const data = fixture(); data.transportSettings!.castRegistrations.cast.amounts = [500, 3000]; openSettings(data);
+    chooseAmount(data, 3000);
+    expect(component(render(data), TransportAmountChoices).props.amounts).toContain(3000);
+    chooseAmount(data, 3000); expect(panel()?.amounts).toEqual([500, 3000]);
+    enterAmount(data, "2500"); button(render(data), "金額を追加").props.onClick(); chooseAmount(data, 2500);
+    expect(component(render(data), TransportAmountChoices).props.amounts).toContain(2500);
+    chooseAmount(data, 2500); expect(panel()?.amounts).toEqual([500, 2500, 3000]);
+  });
+  it.each(["", "0", "-500", "2501", "2500.5", "Infinity", "abc", "9007199254741000"])("不正な自由入力 %s を丸めず保持して追加を拒否する", (amount) => {
+    const data = fixture(); openSettings(data); enterAmount(data, amount);
+    button(render(data), "金額を追加").props.onClick();
+    expect(text(render(data))).toContain("500円以上・500円単位");
+    expect(panel()?.amounts).toEqual([500, 1000]); expect(panel()?.customAmount).toBe(amount);
+    expect(saveTransportSettings).not.toHaveBeenCalled();
+  });
+  it("選択済みの同額を追加すると説明し、重複登録しない", () => {
+    const data = fixture(); openSettings(data); enterAmount(data, "500");
+    button(render(data), "金額を追加").props.onClick();
+    expect(text(render(data))).toContain("この金額は選択済みです"); expect(panel()?.amounts).toEqual([500, 1000]);
+  });
+  it("自由入力と既存ボタンの両方で5種類目を拒否し、解除後は追加できる", () => {
+    const data = fixture(); openSettings(data); chooseAmount(data, 1500); chooseAmount(data, 2000);
+    enterAmount(data, "2500"); button(render(data), "金額を追加").props.onClick();
+    expect(text(render(data))).toContain("最大4種類"); expect(panel()?.amounts).toEqual([500, 1000, 1500, 2000]);
+    chooseAmount(data, 500); button(render(data), "金額を追加").props.onClick();
+    expect(panel()?.amounts).toEqual([1000, 1500, 2000, 2500]);
+    chooseAmount(data, 500); expect(text(render(data))).toContain("最大4種類");
+    expect(panel()?.amounts).toEqual([1000, 1500, 2000, 2500]);
+  });
+  it("追加前の入力は下書きに保持し、保存や画面移動で黙って破棄しない", () => {
+    const data = fixture(); openSettings(data); enterAmount(data, "4500");
+    expect(transportPanelDirty(panel() as never)).toBe(true);
+    button(render(data), "設定を保存").props.onClick();
+    expect(saveTransportSettings).not.toHaveBeenCalled(); expect(text(render(data))).toContain("「金額を追加」を押してから保存");
+    hooks.values = []; hooks.cursor = 0;
+    expect(customInput(render(data)).props.value).toBe("4500");
+    component(render(data), TransportModal).props.onClose();
+    expect(text(render(data))).toContain("保存していない入力を破棄して移動しますか");
+    button(render(data), "戻る").props.onClick(); expect(customInput(render(data)).props.value).toBe("4500");
+    component(render(data), TransportModal).props.onClose(); button(render(data), "破棄して移動").props.onClick(); expect(panel()).toBeNull();
+  });
+  it.each(["busy", "closed", "closing", "stale", "departed"] as const)("%sでは自由入力・追加・設定変更のイベントを直接呼んでも変更しない", (mode) => {
+    const data = fixture(); openSettings(data); enterAmount(data, "2500");
+    if (mode === "closed" || mode === "closing") data.monthStates = [{ month, status: mode, revision: 1 }] as never;
+    if (mode === "stale") data.transportSettings!.revision++;
+    if (mode === "departed") data.casts[0].status = "departed";
+    const node = render(data, mode === "busy"), input = customInput(node), add = button(node, "金額を追加");
+    expect(input.props.disabled).toBe(true); expect(add.props.disabled).toBe(true);
+    input.props.onChange({ target: { value: "3000" } }); add.props.onClick();
+    component(node, TransportAmountChoices).props.onSelect(1500); button(node, "設定を保存").props.onClick();
+    expect(panel()?.customAmount).toBe("2500"); expect(panel()?.amounts).toEqual([500, 1000]); expect(saveTransportSettings).not.toHaveBeenCalled();
+  });
+  it("日別は登録した自由金額を選択して保存し、直接入力欄は表示しない", async () => {
+    const data = fixture(); data.transportSettings!.castRegistrations.cast.amounts = [500, 2500, 4500]; openCalendar(data);
+    expect(component(render(data), TransportAmountChoices).props.amounts).toEqual([500, 2500, 4500]);
+    expect(elements(render(data)).some((row) => row.props["aria-label"] === "自由入力の送迎金額")).toBe(false);
+    chooseAmount(data, 4500); button(render(data), "記録を保存").props.onClick();
+    await vi.waitFor(() => expect(saveCastTransportDay).toHaveBeenCalledExactlyOnceWith(month, "cast", date, 4500, 8, user));
+  });
+  it("ドライバー設定は従来4候補だけで自由入力を追加しない", () => {
+    const data = fixture(); button(render(data), "遠方手当").props.onClick();
+    expect(component(render(data), TransportAmountChoices).props.amounts).toEqual([500, 1000, 1500, 2000]);
+    expect(elements(render(data)).some((row) => row.props["aria-label"] === "自由入力の送迎金額")).toBe(false);
+    chooseAmount(data, 2500); expect(panel()?.amounts).toEqual([500, 1500]);
   });
 });

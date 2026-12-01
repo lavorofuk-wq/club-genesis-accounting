@@ -33,6 +33,8 @@ const identifier = (value: unknown): value is string => typeof value === "string
 const date = (value: unknown): value is string => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
   && Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
 const amount = (value: unknown): value is number => typeof value === "number" && (TRANSPORT_AMOUNTS as readonly number[]).includes(value);
+export const isCastTransportAmount = (value: unknown): value is number => typeof value === "number"
+  && Number.isSafeInteger(value) && value > 0 && value % 500 === 0;
 function requireValue(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message); }
 function map(value: unknown, label: string): Record<string, unknown> {
   if (value == null) return {};
@@ -40,10 +42,16 @@ function map(value: unknown, label: string): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).filter(([, child]) => child != null));
 }
 function list(value: unknown, label: string): unknown[] { return Object.values(map(value, label)); }
-function amounts(value: unknown, label: string, required = false): number[] {
+function amounts(value: unknown, label: string): number[] {
   const rows = list(value, label);
-  requireValue((!required || rows.length > 0) && rows.every(amount) && new Set(rows).size === rows.length,
+  requireValue(rows.every(amount) && new Set(rows).size === rows.length,
     `${label}は500円・1,000円・1,500円・2,000円から重複なく選択してください。`);
+  return (rows as number[]).sort((a, b) => a - b);
+}
+function castAmounts(value: unknown): number[] {
+  const rows = list(value, "キャスト送迎金額");
+  requireValue(rows.length > 0 && rows.length <= 4 && rows.every(isCastTransportAmount) && new Set(rows).size === rows.length,
+    "キャスト送迎金額は500円単位の金額を、重複なく1〜4種類登録してください。");
   return (rows as number[]).sort((a, b) => a - b);
 }
 function metadata(value: Record<string, unknown>) {
@@ -61,7 +69,7 @@ export function normalizeTransportSettings(value: unknown): TransportSettings {
   requireValue(object(value), "送迎設定の保存形式が不正です。");
   const castRegistrations = Object.fromEntries(Object.entries(map(value.castRegistrations, "キャスト送迎登録")).map(([id, row]) => {
     requireValue(identifier(id) && object(row), "キャスト送迎登録の人物IDが不正です。");
-    return [id, { amounts: amounts(row.amounts, "キャスト送迎金額", true) }];
+    return [id, { amounts: castAmounts(row.amounts) }];
   }));
   return { ...metadata(value), castRegistrations, remoteAmounts: amounts(value.remoteAmounts, "遠方手当金額") };
 }
@@ -82,7 +90,7 @@ export function normalizeTransportMonth(value: unknown): TransportMonth {
   const attendance = (row: Record<string, unknown>) => ({ attendanceClosingId: row.attendanceClosingId as string, attendanceIndex: row.attendanceIndex as number });
   const casts = people(value.casts, (row): CastTransportDay => {
     const ids = list(row.legacyInputIds, "旧送迎入力ID");
-    requireValue((row.amount === 0 || amount(row.amount)) && ids.every(identifier) && new Set(ids).size === ids.length,
+    requireValue((row.amount === 0 || isCastTransportAmount(row.amount)) && ids.every(identifier) && new Set(ids).size === ids.length,
       "送迎記録の金額・旧送迎入力IDが不正です。");
     return { ...attendance(row), amount: row.amount as number, legacyInputIds: ids as string[] };
   });

@@ -97,6 +97,35 @@ describe.each(["accounting-dev", "accounting"])("送迎保存境界（%s）", (e
     await expect(saveCastTransportDay(month, "cast_1", "2026-09-31", 500, 0, user)).rejects.toThrow();
     expect(records()).toBeUndefined();
   });
+  it("500円単位の自由金額を登録して日別保存し、既存原本と遠方手当設定を保持する", async () => {
+    const before = structuredClone(memory.values.get(scoped("history")));
+    await saveTransportSettings({ revision: 1, castRegistrations: { cast_1: { amounts: [4500, 500, 2500] } }, remoteAmounts: [500, 1000, 2000] }, month, user);
+    expect(memory.values.get(scoped("config/transportSettings"))).toMatchObject({ revision: 2,
+      castRegistrations: { cast_1: { amounts: [500, 2500, 4500] } }, remoteAmounts: [500, 1000, 2000] });
+    await saveCastTransportDay(month, "cast_1", "2026-09-02", 2500, 0, user);
+    expect(records().casts.cast_1["2026-09-02"].amount).toBe(2500);
+    await saveTransportSettings({ revision: 3, castRegistrations: { cast_1: { amounts: [500, 4500] } }, remoteAmounts: [500, 1000, 2000] }, month, user);
+    expect(records().casts.cast_1["2026-09-02"].amount).toBe(2500);
+    // 候補を変えても保存済みの同額修復は可能で、過去額を候補に丸めない。
+    await saveCastTransportDay(month, "cast_1", "2026-09-02", 2500, 1, user);
+    await saveCastTransportDay(month, "cast_1", "2026-09-02", 4500, 2, user);
+    expect(records().casts.cast_1["2026-09-02"].amount).toBe(4500);
+    expect(memory.values.get(scoped("history"))).toEqual(before);
+  });
+  it("自由金額の不正な単位・重複・5種類の設定を保存前に拒否する", async () => {
+    for (const amounts of [[0], [-500], [2501], [2500.5], [Infinity], [Number.MAX_SAFE_INTEGER + 1], [2500, 2500], [500, 1000, 1500, 2000, 2500]]) {
+      await expect(saveTransportSettings({ revision: 1, castRegistrations: { cast_1: { amounts } }, remoteAmounts: [500] }, month, user)).rejects.toThrow();
+    }
+    expect(memory.transaction).not.toHaveBeenCalled();
+    expect(memory.update).not.toHaveBeenCalled();
+  });
+  it("自由金額をキャストへ登録してもドライバー遠方手当には許可しない", async () => {
+    await saveTransportSettings({ revision: 1, castRegistrations: { cast_1: { amounts: [2500] } }, remoteAmounts: [500] }, month, user);
+    seed([closing("2026-09-02", { drivers: [{ driverId: "driver_1", name: "ドライバー", dailyRate: 5000, dailyPayment: 0 }] })]);
+    await expect(saveDriverTransportDay(month, "driver_1", "2026-09-02", { first: 2500 }, 0, user)).rejects.toThrow("遠方手当");
+    await expect(saveTransportSettings({ revision: 2, castRegistrations: { cast_1: { amounts: [2500] } }, remoteAmounts: [2500] }, month, user)).rejects.toThrow("遠方手当");
+    expect(records()).toBeUndefined();
+  });
   it("経理権限は送迎を編集できない", async () => {
     memory.values.set("users/accountant/role", "accounting");
     await expect(saveCastTransportDay(month, "cast_1", "2026-09-02", 500, 0, user)).rejects.toThrow("権限");
