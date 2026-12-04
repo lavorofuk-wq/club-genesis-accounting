@@ -1,6 +1,6 @@
 {
   "name": "club-genesis-accounting",
-  "version": "2.60.0",
+  "version": "2.61.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -15,6 +15,7 @@
     "firebase": "^12.2.1",
     "jszip": "3.10.1",
     "next": "16.2.12",
+    "pdf-lib": "1.17.1",
     "react": "19.2.4",
     "react-dom": "19.2.4",
     "zod": "^4.1.5"

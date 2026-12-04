@@ -188,3 +188,11 @@ export function buildCastSalesRanking(results: Results, month: string, roster?: 
   rows.forEach((row, index) => { row.rank = index && rows[index - 1].totalSales === row.totalSales ? rows[index - 1].rank : index + 1; });
   return { rows, rosterMissing: normalized === undefined };
 }
+
+/** 検証・集計済みの順位表から出力対象だけを選び、掲載者の順位を付け直す。 */
+export function filterCastSalesRanking(ranking: CastSalesRanking, excludedIds: readonly string[]): CastSalesRanking {
+  const excluded = new Set(excludedIds);
+  const rows = ranking.rows.filter((row) => !excluded.has(row.id)).map((row) => ({ ...row }));
+  rows.forEach((row, index) => { row.rank = index && rows[index - 1].totalSales === row.totalSales ? rows[index - 1].rank : index + 1; });
+  return { ...ranking, rows };
+}
