@@ -2,17 +2,17 @@ import type { ReactElement, ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const harness = vi.hoisted(() => ({
-  values: [] as unknown[], cursor: 0, cleanups: [] as (() => void)[],
-  ranking: { rows: [{ castId: "cast", name: "花子", totalSales: 0 }], rosterMissing: false },
-  build: vi.fn(), create: vi.fn(), serialize: vi.fn(), download: vi.fn(), busy: vi.fn(),
+  values: [] as unknown[], cursor: 0, cleanups: [] as (() => void)[], effects: [] as Array<() => (() => void) | void>,
+  ranking: { rows: [{ id: "cast", name: "花子", rank: 1, totalSales: 0 }], rosterMissing: false },
+  build: vi.fn(), create: vi.fn(), serialize: vi.fn(), download: vi.fn(), pdf: vi.fn(), downloadPdf: vi.fn(), busy: vi.fn(),
 }));
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
   return {
     ...actual,
-    useState: <T,>(initial: T) => {
+    useState: <T,>(initial: T | (() => T)) => {
       const index = harness.cursor++;
-      if (!(index in harness.values)) harness.values[index] = initial;
+      if (!(index in harness.values)) harness.values[index] = typeof initial === "function" ? (initial as () => T)() : initial;
       return [harness.values[index], (value: T) => { harness.values[index] = value; }];
     },
     useRef: <T,>(initial: T) => {
@@ -24,6 +24,7 @@ vi.mock("react", async (importOriginal) => {
       const index = harness.cursor++;
       if (!(index in harness.values)) {
         harness.values[index] = true;
+        harness.effects.push(effect);
         const cleanup = effect();
         if (cleanup) harness.cleanups.push(cleanup);
       }
@@ -32,9 +33,11 @@ vi.mock("react", async (importOriginal) => {
   };
 });
 vi.mock("./update-drafts", () => ({ useUpdateDraftBusy: harness.busy }));
-vi.mock("@/domain/cast-sales-ranking", () => ({ buildCastSalesRanking: harness.build }));
+vi.mock("@/domain/cast-sales-ranking", async (original) => ({ ...await original<typeof import("@/domain/cast-sales-ranking")>(), buildCastSalesRanking: harness.build }));
 vi.mock("@/lib/xlsx/cast-sales-ranking", () => ({ createCastSalesRankingWorkbook: harness.create }));
 vi.mock("@/lib/xlsx/receipt-template", () => ({ downloadReceiptFile: harness.download }));
+vi.mock("@/lib/pdf/cast-sales-ranking", () => ({ createCastSalesRankingPdf: harness.pdf }));
+vi.mock("@/lib/pdf/download", () => ({ downloadRankingPdf: harness.downloadPdf }));
 import { CastSalesRankingExport } from "./cast-sales-ranking-export";
 
 type Props = Parameters<typeof CastSalesRankingExport>[0];
@@ -45,8 +48,8 @@ function elements(node: ReactNode): Element[] {
   const element = node as Element;
   return [element, ...elements(element.props.action as ReactNode), ...elements(element.props.children as ReactNode)];
 }
-function button(node: ReactNode) {
-  const result = elements(node).find((element) => element.type === "button");
+function button(node: ReactNode, label?: string) {
+  const result = elements(node).find((element) => element.type === "button" && (label === undefined || text(element.props.children) === label));
   if (!result) throw new Error("出力ボタンが見つかりません。");
   return result;
 }
@@ -73,11 +76,163 @@ function deferred<T>() {
 }
 const book = () => ({ xlsx: { writeBuffer: harness.serialize } });
 beforeEach(() => {
-  vi.clearAllMocks(); harness.values = []; harness.cursor = 0; harness.cleanups = [];
-  harness.ranking = { rows: [{ castId: "cast", name: "花子", totalSales: 0 }], rosterMissing: false };
+  vi.clearAllMocks(); harness.values = []; harness.cursor = 0; harness.cleanups = []; harness.effects = [];
+  harness.ranking = { rows: [{ id: "cast", name: "花子", rank: 1, totalSales: 0 }], rosterMissing: false };
   harness.build.mockImplementation(() => harness.ranking);
   harness.create.mockResolvedValue(book());
   harness.serialize.mockResolvedValue(new Uint8Array([1, 2, 3]).buffer);
+  harness.pdf.mockResolvedValue(new Uint8Array([4, 5, 6]));
+});
+
+describe("順位表のPDF出力とキャスト除外", () => {
+  const pdfButton = (node: ReactNode) => button(node, "売上順位表をPDF出力");
+  const pickerButton = (node: ReactNode) => button(node, "除外するキャストを選択");
+  const checkbox = (node: ReactNode, id: string) => {
+    const found = elements(node).find((element) => element.type === "input" && element.props["data-cast-id"] === id);
+    if (!found) throw new Error("除外チェックが見つかりません。");
+    return found;
+  };
+  function openPicker(value: Props) { pickerButton(render(value)).props.onClick(); }
+  const closePicker = (value: Props) => button(render(value), "選択を完了").props.onClick();
+  const setup = () => {
+    harness.ranking.rows = [
+      { id: "a", name: "同じ名前", rank: 1, totalSales: 3000 },
+      { id: "b", name: "同じ名前", rank: 2, totalSales: 2000 },
+      { id: "c", name: "三人目", rank: 2, totalSales: 2000 },
+      { id: "zero", name: "出勤なし", rank: 4, totalSales: 0 },
+    ];
+  };
+  const replayEffects = () => {
+    harness.cleanups.forEach((cleanup) => cleanup()); harness.cleanups = [];
+    harness.effects.forEach((effect) => { const cleanup = effect(); if (cleanup) harness.cleanups.push(cleanup); });
+  };
+
+  it.each(["xlsx", "pdf"] as const)("StrictMode相当の初回effect再実行後も初回の%s出力ボタンが機能する", async (format) => {
+    const value = props(), initial = render(value);
+    replayEffects();
+    (format === "xlsx" ? button(initial) : pdfButton(initial)).props.onClick();
+    await vi.waitFor(() => expect(format === "xlsx" ? harness.download : harness.downloadPdf).toHaveBeenCalledOnce());
+    expect(notice(render(value))).toContain("1名分出力しました");
+  });
+  it("PDF生成中にeffectが再セットアップされても中断前のファイルは保存しない", async () => {
+    const value = props(), pending = deferred<Uint8Array>(); harness.pdf.mockReturnValueOnce(pending.promise);
+    pdfButton(render(value)).props.onClick(); await vi.waitFor(() => expect(harness.pdf).toHaveBeenCalledOnce());
+    replayEffects();
+    expect(() => harness.pdf.mock.calls[0][2]()).toThrow("出力中に対象月");
+    pending.resolve(new Uint8Array([1]));
+    await vi.waitFor(() => expect(notice(render(value))).toContain("出力中に対象月"));
+    expect(harness.downloadPdf).not.toHaveBeenCalled();
+  });
+
+  it("既存XLSXに加えてPDFを直接保存し、専用helperへPDFファイル名を渡す", async () => {
+    const value = props(); pdfButton(render(value)).props.onClick();
+    await vi.waitFor(() => expect(harness.downloadPdf).toHaveBeenCalledOnce());
+    expect(harness.pdf).toHaveBeenCalledWith(harness.ranking, value.month, expect.any(Function));
+    expect(harness.downloadPdf).toHaveBeenCalledWith(new Uint8Array([4, 5, 6]), "GENESIS売上順位表_2026-09.pdf");
+    expect(harness.create).not.toHaveBeenCalled(); expect(harness.download).not.toHaveBeenCalled();
+  });
+  it("ID単位で除外し、PDF・XLSXへ同じ再順位結果を渡して元の名簿・金額を変更しない", async () => {
+    setup(); const value = props(), original = structuredClone(harness.ranking), inputs = structuredClone(value);
+    openPicker(value); checkbox(render(value), "a").props.onChange();
+    expect(checkbox(render(value), "a").props.checked).toBe(true);
+    expect(checkbox(render(value), "b").props.checked).toBe(false);
+    expect(text(render(value))).toContain("元 1位"); expect(text(render(value))).toContain("￥3,000");
+    expect(text(render(value))).toContain("識別ID: a"); expect(text(render(value))).toContain("識別ID: b");
+    expect(text(render(value))).not.toContain("識別ID: zero");
+    closePicker(value); button(render(value)).props.onClick();
+    await vi.waitFor(() => expect(harness.download).toHaveBeenCalledOnce());
+    pdfButton(render(value)).props.onClick(); await vi.waitFor(() => expect(harness.downloadPdf).toHaveBeenCalledOnce());
+    const exported = harness.create.mock.calls[0][0];
+    expect(exported.rows.map((row: { id: string; rank: number }) => [row.id, row.rank])).toEqual([["b", 1], ["c", 1], ["zero", 3]]);
+    expect(harness.pdf.mock.calls[0][0]).toEqual(exported);
+    expect(harness.ranking).toEqual(original); expect(value).toEqual(inputs);
+  });
+  it("同名・同額・同順位でも識別IDを表示し一人だけを除外できる", () => {
+    setup(); harness.ranking.rows[1] = { ...harness.ranking.rows[0], id: "b" };
+    const value = props(); openPicker(value);
+    const tree = render(value); expect(text(tree)).toContain("識別ID: a"); expect(text(tree)).toContain("識別ID: b");
+    checkbox(tree, "b").props.onChange();
+    expect(checkbox(render(value), "a").props.checked).toBe(false); expect(checkbox(render(value), "b").props.checked).toBe(true);
+  });
+  it("全員除外では両形式の出力を止め、解除操作は残す", async () => {
+    const value = props(); openPicker(value); checkbox(render(value), "cast").props.onChange(); closePicker(value);
+    const tree = render(value); expect(button(tree).props.disabled).toBe(true); expect(pdfButton(tree).props.disabled).toBe(true);
+    expect(pickerButton(tree).props.disabled).toBe(false); expect(text(tree)).toContain("出力するキャストがいません");
+    button(tree).props.onClick(); pdfButton(tree).props.onClick(); expect(harness.create).not.toHaveBeenCalled(); expect(harness.pdf).not.toHaveBeenCalled();
+    openPicker(value); button(render(value), "除外をすべて解除").props.onClick();
+    expect(checkbox(render(value), "cast").props.checked).toBe(false); closePicker(value);
+    expect(button(render(value)).props.disabled).toBe(false);
+  });
+  it("検索で非表示になったキャストの除外を失わず、選択だけを画面内に保持する", () => {
+    setup(); const value = props(); openPicker(value); checkbox(render(value), "a").props.onChange();
+    const search = elements(render(value)).find((row) => row.type === "input" && row.props.type === "search")!;
+    search.props.onChange({ target: { value: "三人目" } });
+    expect(elements(render(value)).filter((row) => row.props.type === "checkbox")).toHaveLength(1);
+    expect(checkbox(render(value), "c").props.checked).toBe(false);
+    closePicker(value); openPicker(value); expect(checkbox(render(value), "a").props.checked).toBe(true);
+  });
+  it("月変更の最初の描画で除外を解除し、元の月へ戻っても復元しない", async () => {
+    setup(); const value = props(); openPicker(value); checkbox(render(value), "a").props.onChange();
+    const next = { ...value, month: "2026-10" };
+    expect(text(render(next))).toContain("除外 0名");
+    expect(elements(render(next)).some((row) => row.props.type === "checkbox")).toBe(false);
+    render(value); openPicker(value); expect(checkbox(render(value), "a").props.checked).toBe(false); closePicker(value);
+    button(render(value)).props.onClick(); await vi.waitFor(() => expect(harness.download).toHaveBeenCalledOnce());
+    expect(harness.create.mock.calls[0][0].rows).toHaveLength(4);
+  });
+  it("再読込相当の再マウントで除外を引き継がない", () => {
+    const value = props(); openPicker(value); checkbox(render(value), "cast").props.onChange();
+    harness.cleanups.forEach((cleanup) => cleanup()); harness.values = []; harness.cursor = 0; harness.cleanups = [];
+    openPicker(value); expect(checkbox(render(value), "cast").props.checked).toBe(false);
+  });
+  it.each(["xlsx", "pdf"] as const)("%s生成中は両方の生成・選択変更を重複実行しない", async (format) => {
+    const value = props(), pending = deferred<any>(); openPicker(value);
+    const before = render(value), staleCheckbox = checkbox(before, "cast");
+    if (format === "xlsx") harness.create.mockReturnValueOnce(pending.promise); else harness.pdf.mockReturnValueOnce(pending.promise);
+    (format === "xlsx" ? button(before) : pdfButton(before)).props.onClick();
+    await vi.waitFor(() => expect(format === "xlsx" ? harness.create : harness.pdf).toHaveBeenCalledOnce());
+    const busy = render(value); expect(button(busy).props.disabled).toBe(true); expect(pdfButton(busy).props.disabled).toBe(true); expect(pickerButton(busy).props.disabled).toBe(true);
+    button(busy).props.onClick(); pdfButton(busy).props.onClick(); staleCheckbox.props.onChange();
+    expect(checkbox(render(value), "cast").props.checked).toBe(false);
+    pending.resolve(format === "xlsx" ? book() : new Uint8Array([4, 5, 6]));
+    await vi.waitFor(() => expect(format === "xlsx" ? harness.download : harness.downloadPdf).toHaveBeenCalledOnce());
+    expect(format === "xlsx" ? harness.pdf : harness.create).not.toHaveBeenCalled();
+  });
+  it.each(["month", "results", "roster", "disabledReason"] as const)("PDF生成中の%s変更は完了したファイルも保存しない", async (field) => {
+    const value = props(), pending = deferred<Uint8Array>(); harness.pdf.mockReturnValueOnce(pending.promise);
+    pdfButton(render(value)).props.onClick(); await vi.waitFor(() => expect(harness.pdf).toHaveBeenCalledOnce());
+    const latest = { ...value };
+    if (field === "month") latest.month = "2026-10";
+    if (field === "results") latest.results = { castRewards: [], castSalesReports: [] };
+    if (field === "roster") latest.roster = { ...value.roster } as never;
+    if (field === "disabledReason") latest.disabledReason = "保存中です。";
+    render(latest);
+    expect(() => harness.pdf.mock.calls[0][2]()).toThrow("出力中に対象月");
+    pending.resolve(new Uint8Array([1])); await vi.waitFor(() => { render(latest); expect(harness.busy).toHaveBeenLastCalledWith("accounting.export.castSalesRanking", false); });
+    expect(harness.downloadPdf).not.toHaveBeenCalled();
+  });
+  it("PDF生成中のアンマウントは完了通知も保存も行わない", async () => {
+    const value = props(), pending = deferred<Uint8Array>(); harness.pdf.mockReturnValueOnce(pending.promise);
+    pdfButton(render(value)).props.onClick(); await vi.waitFor(() => expect(harness.pdf).toHaveBeenCalledOnce());
+    harness.cleanups.forEach((cleanup) => cleanup()); expect(() => harness.pdf.mock.calls[0][2]()).toThrow("画面を閉じた");
+    pending.resolve(new Uint8Array([1])); await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(harness.downloadPdf).not.toHaveBeenCalled(); expect(notice(render(value))).toBeUndefined();
+  });
+  it("除外変更直前の古い出力イベントでは変更前の名簿を保存しない", () => {
+    setup(); const value = props(); openPicker(value);
+    const tree = render(value), oldXlsx = button(tree).props.onClick, oldPdf = pdfButton(tree).props.onClick;
+    checkbox(tree, "a").props.onChange(); oldXlsx(); oldPdf();
+    expect(harness.create).not.toHaveBeenCalled(); expect(harness.pdf).not.toHaveBeenCalled();
+  });
+  it.each(["pdf", "downloadPdf"] as const)("PDFの%s失敗時に選択を保持して再試行できる", async (stage) => {
+    setup(); const value = props(); openPicker(value); checkbox(render(value), "a").props.onChange(); closePicker(value);
+    if (stage === "pdf") harness.pdf.mockRejectedValueOnce(new Error("PDF保存失敗")); else harness.downloadPdf.mockImplementationOnce(() => { throw new Error("PDF保存失敗"); });
+    pdfButton(render(value)).props.onClick(); await vi.waitFor(() => expect(notice(render(value))).toContain("PDF保存失敗"));
+    expect(pdfButton(render(value)).props.disabled).toBe(false); openPicker(value); expect(checkbox(render(value), "a").props.checked).toBe(true); closePicker(value);
+    const before = harness.downloadPdf.mock.calls.length; pdfButton(render(value)).props.onClick();
+    await vi.waitFor(() => expect(harness.downloadPdf).toHaveBeenCalledTimes(before + 1));
+    expect(harness.pdf.mock.lastCall?.[0].rows).toHaveLength(3);
+  });
 });
 
 describe("キャスト売上順位表の非同期出力", () => {

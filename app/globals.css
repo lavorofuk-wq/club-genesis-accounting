@@ -203,6 +203,12 @@ tbody tr:hover { background: #f8f9f9; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 100; padding: 28px; background: rgba(15,29,36,.58); display: grid; place-items: center; overflow-y: auto; }
 .modal { width: min(760px, 100%); max-height: calc(100vh - 56px); overflow-y: auto; border: 1px solid #9ca9af; border-radius: 3px; background: #fff; padding: 21px; box-shadow: 0 12px 40px rgba(0,0,0,.22); }
 .modal-body { min-width: 0; margin: 0; border: 0; padding: 0; }
+.ranking-exclusion-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-height: 52vh; overflow-y: auto; margin-top: 14px; }
+.ranking-exclusion-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 11px; border: 1px solid var(--line); border-radius: 3px; cursor: pointer; }
+.ranking-exclusion-row > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ranking-exclusion-row small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
+.ranking-exclusion-row input { flex: none; width: 18px; height: 18px; accent-color: var(--navy); }
+@media (max-width: 600px) { .ranking-exclusion-list { grid-template-columns: 1fr; } }
 
 .stepper { margin: -18px -18px 18px; display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--line); background: #eef1f2; }
 .stepper span { padding: 11px 14px; border-right: 1px solid var(--line); color: var(--muted); font-size: 11px; font-weight: 700; }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CastRecord, CastReward, CastSalesDay, CastSalesReport } from "./gms";
-import { buildCastSalesRanking, buildCastSalesRankingRoster, normalizeCastSalesRankingRoster, type CastSalesRankingRoster } from "./cast-sales-ranking";
+import { buildCastSalesRanking, buildCastSalesRankingRoster, filterCastSalesRanking, normalizeCastSalesRankingRoster, type CastSalesRankingRoster } from "./cast-sales-ranking";
 
 const month = "2026-09";
 
@@ -249,5 +249,67 @@ describe("売上順位表の集計", () => {
     expect(() => buildCastSalesRanking(input, month, { schemaVersion: 1, entries: [] })).toThrow("見つかりません");
     input.castRewards[0].trialOnly = true;
     expect(() => buildCastSalesRanking(input, month, { schemaVersion: 1, entries: [{ id: "cast-1", name: "体入" }] })).toThrow("体入区分");
+  });
+});
+
+describe("売上順位表の出力対象からの除外", () => {
+  function ranking() {
+    return buildCastSalesRanking(results([
+      report("a", [day({ honShimeiSales: 300000, jonaiExtensionSales: 0, totalSales: 300000 })]),
+      report("b", [day({ honShimeiSales: 200000, jonaiExtensionSales: 0, totalSales: 200000 })]),
+      report("c", [day({ honShimeiSales: 200000, jonaiExtensionSales: 0, totalSales: 200000 })]),
+      report("d", [day({ honShimeiSales: 100000, jonaiExtensionSales: 0, totalSales: 100000 })]),
+    ]), month);
+  }
+
+  it("元の1位を除外して掲載者を1・1・3へ付け直す", () => {
+    const filtered = filterCastSalesRanking(ranking(), ["a"]);
+    expect(filtered.rows.map((row) => [row.id, row.rank, row.totalSales])).toEqual([
+      ["b", 1, 200000], ["c", 1, 200000], ["d", 3, 100000],
+    ]);
+  });
+
+  it("同順位の一人だけを除外すると後続の順位も詰める", () => {
+    const filtered = filterCastSalesRanking(ranking(), ["b"]);
+    expect(filtered.rows.map((row) => [row.id, row.rank])).toEqual([["a", 1], ["c", 2], ["d", 3]]);
+  });
+
+  it("同名別IDと売上0円は区別し、選んだIDだけを除外する", () => {
+    const original = buildCastSalesRanking(results([]), month, { schemaVersion: 1, entries: [
+      { id: "a", name: "あい" }, { id: "b", name: "あい" }, { id: "c", name: "いと" },
+    ] });
+    const filtered = filterCastSalesRanking(original, ["b"]);
+    expect(filtered.rows.map((row) => [row.id, row.name, row.rank, row.totalSales])).toEqual([
+      ["a", "あい", 1, 0], ["c", "いと", 1, 0],
+    ]);
+    expect(filtered.rosterMissing).toBe(false);
+  });
+
+  it.each([false, true])("全員除外でも名簿未保存の状態=%sを維持し、空の出力対象を返す", (rosterMissing) => {
+    const original = { ...ranking(), rosterMissing };
+    expect(filterCastSalesRanking(original, original.rows.map((row) => row.id))).toEqual({ rows: [], rosterMissing });
+  });
+
+  it("空名簿・重複した除外ID・名簿にないIDで対象を誤って除外しない", () => {
+    expect(filterCastSalesRanking({ rows: [], rosterMissing: true }, ["missing"])).toEqual({ rows: [], rosterMissing: true });
+    expect(filterCastSalesRanking(ranking(), ["b", "b", "missing"])).toEqual(filterCastSalesRanking(ranking(), ["b"]));
+    expect(filterCastSalesRanking(ranking(), ["missing"])).toEqual(ranking());
+  });
+
+  it("元の順位表と除外ID配列を変更せず、金額・名前・本数・勤務時間をそのまま出力する", () => {
+    const original = ranking();
+    const before = structuredClone(original);
+    original.rows.forEach(Object.freeze);
+    Object.freeze(original.rows); Object.freeze(original);
+    const exclusions = Object.freeze(["a"]);
+    const filtered = filterCastSalesRanking(original, exclusions);
+    expect(original).toEqual(before); expect(exclusions).toEqual(["a"]);
+    expect(filtered).not.toBe(original); expect(filtered.rows).not.toBe(original.rows);
+    for (const row of filtered.rows) {
+      const source = original.rows.find((entry) => entry.id === row.id)!;
+      expect(row).not.toBe(source);
+      expect({ ...row, rank: source.rank }).toEqual(source);
+    }
+    expect(filterCastSalesRanking(original, [])).toEqual(before);
   });
 });
