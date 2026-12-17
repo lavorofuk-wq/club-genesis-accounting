@@ -69,6 +69,9 @@ beforeEach(() => {
   memory.values.clear();
   vi.clearAllMocks();
   memory.values.set("users/test-shop/role", "shop");
+  const trial = { status: "trial", trialHourlyRate: 1203, trialDate: "2026-09-09" };
+  memory.values.set("staff/staff-1", { ...trial, name: "体入スタッフ" });
+  for (const id of ["cast-1", "corrected-cast"]) memory.values.set(`casts/${id}`, { ...trial, name: "体入キャスト" });
   memory.get.mockImplementation(async (reference: { path: string }) => ({
     val: () => structuredClone(memory.values.get(reference.path) ?? null),
     exists: () => memory.values.has(reference.path),
@@ -298,8 +301,15 @@ describe("体入スタッフの日別1円給与と既存実支払の送信検証
       staffWork: [staff(1503)], cash: value.cash });
   });
 
-  it.each([1500, 1501, 1503.75, 1504])("新規送信の給与全額と異なる日払い%s円を拒否する", async (payment) => {
-    await expect(submitClosing(fixture(payment), user)).rejects.toThrow("体入給与は当日の基本給与全額を日払いにしてください。");
+  it.each([0, 1500, 1501, 1504])("給与と異なる体入スタッフの実支払額%s円を現金照合と一緒に保存する", async (payment) => {
+    const value = fixture(payment);
+    value.staffWork[0].hourlyRate = 1800;
+    await submitClosing(value, user);
+    expect(memory.values.get(path)).toMatchObject({ staffWork: [{ hourlyRate: 1800, dailyPayment: payment }], cash: value.cash });
+  });
+
+  it("体入スタッフの実支払額に1円未満の端数を認めない", async () => {
+    await expect(submitClosing(fixture(1503.75), user)).rejects.toThrow("体入日払いは1円単位");
     expect(memory.transaction.mock.calls.some(([reference]) => reference.path.startsWith("history/"))).toBe(false);
   });
 
@@ -329,36 +339,39 @@ describe("体入スタッフの日別1円給与と既存実支払の送信検証
     expect(memory.values.get(path)).toMatchObject({ staffDailyPaymentTotal: 1500, staffWork: before.staffWork, cash: before.cash });
   });
 
-  it("再送の値が旧実支払額とも新しい給与全額とも異なる場合は拒否する", async () => {
+  it("再送時に実支払額を変更した場合は既存の現金改訂手順を要求する", async () => {
     const before = saved();
     memory.values.set(path, before);
-    await expect(submitClosing(fixture(1501), user, timestamp)).rejects.toThrow("体入給与は当日の基本給与全額を日払いにしてください。");
+    await expect(submitClosing(fixture(1501), user, timestamp)).rejects.toThrow("保存済みの現金記録を変更する理由");
     expect(memory.values.get(path)).toEqual(before);
     expect(memory.transaction.mock.calls.some(([reference]) => reference.path.startsWith("history/"))).toBe(false);
   });
 
-  it("クライアント側が旧額を主張してもサーバーの保存実額と異なれば拒否する", async () => {
-    memory.values.set(path, saved(1400));
-    await expect(submitClosing(fixture(1500), user, timestamp)).rejects.toThrow("体入給与は当日の基本給与全額を日払いにしてください。");
-    expect(memory.transaction.mock.calls.some(([reference]) => reference.path.startsWith("history/"))).toBe(false);
+  it("差戻し後はマスタがなくても、同じ本人の時給訂正と旧日払い額の保持ができる", async () => {
+    memory.values.set(path, saved());
+    memory.values.delete("staff/staff-1");
+    const value = fixture(1500);
+    value.staffWork[0].hourlyRate = 1800;
+    await submitClosing(value, user, timestamp);
+    expect(memory.values.get(path)).toMatchObject({ staffWork: [{ hourlyRate: 1800, dailyPayment: 1500 }] });
   });
 
   it.each([
     { staffId: "other-staff" },
     { kind: "regular" as const },
-  ])("別スタッフ・別区分の保存実額を流用しない %#", async (override) => {
+  ])("別スタッフ・別区分の保存済み行で取消済み体入日を復活させない %#", async (override) => {
     const before = saved();
     before.staffWork[0] = { ...before.staffWork[0], ...override };
     memory.values.set(path, before);
-    await expect(submitClosing(fixture(1500), user, timestamp)).rejects.toThrow("体入給与は当日の基本給与全額を日払いにしてください。");
+    memory.values.set("staff/staff-1", { name: "体入スタッフ", status: "trial", trialDate: "2026-09-01" });
+    await expect(submitClosing(fixture(1500), user, timestamp)).rejects.toThrow("体入登録が営業日と一致しません");
     expect(memory.transaction.mock.calls.some(([reference]) => reference.path.startsWith("history/"))).toBe(false);
   });
 
-  it("同一IDの保存済み体入スタッフが重複する場合は旧額を推測して採用しない", async () => {
-    const before = saved();
-    before.staffWork.push({ ...before.staffWork[0] });
-    memory.values.set(path, before);
-    await expect(submitClosing(fixture(1500), user, timestamp)).rejects.toThrow("体入給与は当日の基本給与全額を日払いにしてください。");
+  it("同一IDの体入スタッフの重複送信を拒否する", async () => {
+    const value = fixture(1500);
+    value.staffWork.push({ ...value.staffWork[0], dailyPayment: 0 });
+    await expect(submitClosing(value, user)).rejects.toThrow("重複");
   });
 
   it("他端末で更新された日次は旧実額を保持していても上書きしない", async () => {
@@ -443,6 +456,24 @@ describe("体入キャスト日払いの1円送信", () => {
     const value = castFixture(1503);
     await submitClosing(value, user);
     expect(memory.values.get(path)).toMatchObject({ casts: [{ dailyPayment: 1503 }], cash: value.cash });
+  });
+
+  it("取消済み再体入日の新規送信は拒否し、登録された日別単価と当日の訂正を検証する", async () => {
+    const value = castFixture(1503);
+    const first = { name: "体入キャスト", status: "trial", trialDate: "2026-09-01", trialHourlyRate: 1203 };
+    memory.values.set("casts/cast-1", first);
+    await expect(submitClosing(value, user)).rejects.toThrow("体入登録が営業日と一致しません");
+    memory.values.set("casts/cast-1", { ...first, trialDailyRates: { "2026-09-09": 2000 } });
+    await expect(submitClosing(value, user)).rejects.toThrow("体入時給が登録内容と異なります");
+    value.casts[0].trialRateCorrected = true;
+    await submitClosing(value, user);
+    expect(memory.values.get(path)).toMatchObject({ casts: [{ hourlyRate: 1203, trialRateCorrected: true }] });
+  });
+
+  it("在籍キャストの時給訂正フラグを拒否する", async () => {
+    const value = beautyFixture(0);
+    value.casts[0].trialRateCorrected = true;
+    await expect(submitClosing(value, user)).rejects.toThrow("体入時給の訂正内容");
   });
 
   it("体入キャストの日払いに1円未満の端数を保存しない", async () => {

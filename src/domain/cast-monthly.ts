@@ -28,11 +28,11 @@ export function castHasApprovedRegularWork(closings: DailyClosing[], activeId: s
     && closing.casts?.some((row) => row.kind === "regular" && row.masterId === activeId));
 }
 
-export function castTrialRateOverrideForMonth(cast: CastRecord | undefined, month: string) {
+export function castTrialRateOverrideForMonth(cast: Pick<CastRecord, "trialHourlyRates"> | undefined, month: string) {
   return rateForMonth(cast?.trialHourlyRates || {}, month);
 }
 
-export function castTrialRateForMonth(cast: CastRecord | undefined, month: string) {
+export function castTrialRateForMonth(cast: Pick<CastRecord, "trialHourlyRates" | "trialHourlyRate"> | undefined, month: string) {
   return castTrialRateOverrideForMonth(cast, month) || cast?.trialHourlyRate || 0;
 }
 

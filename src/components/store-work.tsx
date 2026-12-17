@@ -4,11 +4,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import { secureRandomUUID } from "@/lib/crypto-compat";
 import type {
-  BottleAllocation, CashReconciliation, CastKind, DailyCast, DailyClosing, DailyDriverWork, DailyEmployeePayment, DailyExpense, DailyStaffWork, ExpenseCategory,
+  BottleAllocation, CashReconciliation, DailyCast, DailyClosing, DailyDriverWork, DailyEmployeePayment, DailyExpense, DailyStaffWork, ExpenseCategory,
   PosClosingV3, PosItem, PosTransaction, ReconciledDailyCastInputs
 } from "@/domain/gms";
 import { buildDailyCasts, calculateCash, canMapAsDispatch, deriveReeditCastMapping, floorTen, floorYen, hoursBetweenQuarter, invalidTrialBeautyExpensesForRows, isCastMappingComplete, isUnapprovedClosingStatus, mergeReconciledDailyCastInputs, parsePosClosingV3, posCastReferences, posItemOccurrenceKey, rateForMonth, requiresBottleCost, restoreDailyCastBackMetadata, staffCandidatesForBusinessDate } from "@/domain/gms";
-import { castIntroducerOverrideForMonth, castTrialRateForMonth } from "@/domain/cast-monthly";
+import { castIntroducerOverrideForMonth } from "@/domain/cast-monthly";
+import { hasTrialDay, trialRateOnDate } from "@/domain/trial-days";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import { STAFF_MONTHLY_RATES_START_MONTH, staffMonthlyRateForMonth } from "@/domain/staff-rates";
 import { calculateConfirmedCashFunding, cashFundingDraftContext, cashFundingIssues, recommendedPersonalRepayment, cashDayIssues, cashChangeImpacts, sameCashReconciliation, assertCashLedgerChange } from "@/domain/cash-funding";
@@ -19,8 +20,11 @@ import { deleteUnapprovedClosing, submitClosing, withdrawClosing } from "@/lib/f
 import { Card, Field, MoneyInput, Modal, StatusPill, Table, yen } from "./ui";
 import { useRecoverableState, useUpdateDraftBusy } from "./update-drafts";
 import { PrintPreview } from "./print-preview";
+import { TrialRegistration } from "./trial-registration";
 
 type Props = { data: AccountingWorkspaceData; user: User; busy: boolean; run: (action: () => Promise<unknown>, message: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void };
+type TrialResult = Parameters<Parameters<typeof TrialRegistration>[0]["onRegistered"]>[0];
+type PendingTrial = TrialResult & { kind: "cast" | "staff"; businessDate: string; submissionId: string };
 type Stage = "json" | "details" | "cash" | "preview";
 type MissingBottleCost = { transaction: PosTransaction; item: PosItem; sourceKey: string };
 
@@ -59,6 +63,19 @@ export function jsonReimportConfirmation(previousDate: string, nextDate: string)
 
 export function shouldResetDailyInputsForJson(previousDate: string, nextDate: string) {
   return Boolean(previousDate && previousDate !== nextDate);
+}
+
+type PosReference = ReturnType<typeof posCastReferences>[number];
+
+function castCandidatesOnDate(casts: AccountingWorkspaceData["casts"], businessDate: string, source: PosReference) {
+  if (!businessDate || source.kind === "dispatch") return [];
+  return casts.filter((row) => !row.deletedAt && row.name === source.name && (source.kind === "trial"
+    ? row.status === "trial" && hasTrialDay(row, businessDate)
+    : row.status !== "trial" && row.hiredAt && row.hiredAt <= businessDate && (!row.departedAt || row.departedAt >= businessDate)));
+}
+
+function hasSameNameTrial(sources: PosReference[], source: PosReference) {
+  return source.kind === "trial" && sources.some((other) => other.kind === "trial" && other.id !== source.id && other.name === source.name);
 }
 
 export function retainCurrentCastMappingForJson(
@@ -263,6 +280,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const [castRowsSourcePos, setCastRowsSourcePos] = useRecoverableState<PosClosingV3 | null>(`${draftKey}.castRowsSourcePos`, initial?.posSnapshot || null);
   const [unmatchedCastDrafts, setUnmatchedCastDrafts] = useRecoverableState<DailyCast[]>(`${draftKey}.unmatchedCastDrafts`, []);
   const [staffWork, setStaffWork] = useRecoverableState<DailyStaffWork[]>(`${draftKey}.staffWork`, () => initial?.staffWork || []);
+  const [editedTrialStaff, setEditedTrialStaff] = useRecoverableState<string[]>(`${draftKey}.editedTrialStaff`, []);
+  const [pendingTrial, setPendingTrial] = useRecoverableState<PendingTrial | null>(`${draftKey}.pendingTrial`, null);
   const [employeePayments, setEmployeePayments] = useRecoverableState<DailyEmployeePayment[]>(`${draftKey}.employeePayments`, () => initial?.employeePayments || []);
   const [employeeId, setEmployeeId] = useRecoverableState(`${draftKey}.employeeId`, "");
   const [employeeAmount, setEmployeeAmount] = useRecoverableState(`${draftKey}.employeeAmount`, 0);
@@ -320,9 +339,9 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const staffCandidates = staffCandidatesForBusinessDate(data.staff, data.archivedStaff, pos?.businessDate || "").filter((row) => row.employmentType !== "employee");
   const employeeCandidates = data.staff.filter((row) => row.employmentType === "employee" && !row.deletedAt
     && row.status !== "trial" && activeOnBusinessDate(row.hiredAt, row.departedAt));
-  const candidates = (kind: CastKind, name: string) => kind === "dispatch" ? [] : data.casts.filter((row) => row.name === name && (kind === "trial"
-    ? row.status === "trial" && row.trialDate === pos?.businessDate
-    : row.status !== "trial" && activeOnBusinessDate(row.hiredAt, row.departedAt)));
+  const candidates = (source: PosReference) => castCandidatesOnDate(data.casts, pos?.businessDate || "", source);
+  const trialAssignedElsewhere = (source: PosReference, masterId: string) => source.kind === "trial" && references.some((other) =>
+    other.kind === "trial" && other.id !== source.id && mapping[other.id] === masterId);
   const initialSnapshotFor = (source: (typeof references)[number]) => {
     if (!allowInitialSnapshotMapping || !initial || !pos || initial.businessDate !== pos.businessDate) return undefined;
     const snapshot = initial.casts.find((row) => row.posCastId === source.id);
@@ -337,11 +356,14 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       : "入店取消済みのキャストです。正しいキャストを選んでください。";
     if (selected === "dispatch") return canMapAsDispatch(source.kind) ? "" : "在籍キャストは派遣として処理できません";
     if (source.kind === "dispatch") return "派遣キャストとして再照合してください";
-    return candidates(source.kind, source.name).some((row) => row.id === selected) || Boolean(initialSnapshotFor(source))
+    if (trialAssignedElsewhere(source, selected)) return "同じ体入キャストを複数のPOS行に割り当てることはできません。";
+    return candidates(source).some((row) => row.id === selected) || Boolean(initialSnapshotFor(source))
       ? ""
       : "選択済みデータが現在の営業日・名前・区分と一致しません";
   };
   const mappingComplete = isCastMappingComplete(references, mapping) && references.every((source) => !mappingIssue(source));
+  const unmatchedTrialTargets = references.filter((source) => source.kind === "trial" && mappingIssue(source))
+    .map(({ id, name }) => ({ id, name }));
   const costsComplete = missingBottles.every((bottle) => {
     const value = specialCostValue(specialCosts, bottle);
     return value !== undefined && Number.isFinite(value) && value >= 0;
@@ -350,6 +372,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const workflowLock = lockedMonthMessage(data, pos?.businessDate || initial?.businessDate || "");
   const duplicateClosing = duplicateClosingForNewWorkflow(pos?.businessDate || "", initial, data.closings);
   const duplicateMessage = duplicateClosing ? existingClosingSubmissionMessage(duplicateClosing) : "";
+  const registrationBusy = busy || jsonReading || Boolean(pendingTrial);
   useEffect(() => {
     if ((workflowLock || hasCancelledMapping) && stage !== "json") setStage("json");
   }, [stage, workflowLock, hasCancelledMapping]);
@@ -366,7 +389,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     const savedReferences = new Map(reeditSourcePos
       ? posCastReferences(reeditSourcePos).map((source) => [source.id, source] as const)
       : []);
-    posCastReferences(closing).forEach((source) => {
+    const sources = posCastReferences(closing);
+    sources.forEach((source) => {
       if (retainedMapping[source.id]) {
         auto[source.id] = retainedMapping[source.id];
         return;
@@ -380,9 +404,9 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
           auto[source.id] = savedMapping[source.id];
           return;
         }
-        const matches = data.casts.filter((row) => row.name === source.name && (source.kind === "trial"
-          ? row.status === "trial" && row.trialDate === closing.businessDate
-          : row.status !== "trial" && Boolean(row.hiredAt && row.hiredAt <= closing.businessDate && (!row.departedAt || row.departedAt >= closing.businessDate))));
+        // 同日に同名の体入がいる場合は、POS・マスタのどちらが複数でも自動決定しない。
+        if (hasSameNameTrial(sources, source)) return;
+        const matches = castCandidatesOnDate(data.casts, closing.businessDate, source);
         if (matches.length === 1) auto[source.id] = matches[0].id;
       }
     });
@@ -395,6 +419,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     setCastRowsSourcePos(null);
     setUnmatchedCastDrafts([]);
     setStaffWork([]);
+    setEditedTrialStaff([]);
+    setPendingTrial(null);
     setEmployeePayments([]);
     setEmployeeId("");
     setEmployeeAmount(0);
@@ -447,18 +473,24 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       setStage("details");
       return false;
     }
+    const invalidRate = [...castRows, ...staffWork].find((row) => row.kind === "trial" && (!Number.isSafeInteger(row.hourlyRate) || row.hourlyRate <= 0));
+    if (invalidRate) {
+      setError(`${invalidRate.name}の体入時給は1円以上の整数を入力してください。`);
+      setStage("details");
+      return false;
+    }
     return true;
   };
 
   const createRows = () => {
-    if (!pos) return;
+    if (!pos || registrationBusy) return;
     if (workflowLock) return setError(workflowLock);
     if (duplicateMessage) return setError(duplicateMessage);
     if (!mappingComplete) return setError("未照合、または現在の営業日・名前・区分と一致しないキャストがあります。再照合してください。");
     if (!costsComplete) return setError("今回のみの酒代原価をすべて入力してください。");
     const details = Object.fromEntries(references.map((source) => {
       if (mapping[source.id] === "dispatch") return [source.id, { masterId: "", name: source.name, kind: "dispatch" as const, hourlyRate: 0 }];
-      const cast = candidates(source.kind, source.name).find((row) => row.id === mapping[source.id]);
+      const cast = candidates(source).find((row) => row.id === mapping[source.id]);
       const savedSnapshot = initialSnapshotFor(source);
       if (savedSnapshot) return [source.id, {
         masterId: savedSnapshot.masterId,
@@ -473,7 +505,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
         : undefined;
       return [source.id, {
         masterId: cast?.id || "", name: cast?.name || source.name, kind: source.kind,
-        hourlyRate: source.kind === "trial" ? castTrialRateForMonth(cast, month) : rateForMonth(cast?.hourlyRates || {}, month),
+        hourlyRate: source.kind === "trial" ? trialRateOnDate(cast, pos.businessDate) : rateForMonth(cast?.hourlyRates || {}, month),
         introducer: introducer ? {
           id: introducer.id,
           name: introducer.name,
@@ -505,26 +537,33 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   };
 
   const updateCast = (posId: string, patch: Partial<DailyCast>) => setCastRows((rows) => rows.map((row) => row.posCastId === posId ? { ...row, ...patch } : row));
-  const addStaff = () => {
-    const staff = staffCandidates.find((row) => row.id === staffId);
+  const updateStaff = (row: DailyStaffWork, patch: Partial<Pick<DailyStaffWork, "hourlyRate" | "dailyPayment">>) => {
+    if (row.kind === "trial") setEditedTrialStaff((ids) => ids.includes(row.staffId) ? ids : [...ids, row.staffId]);
+    setStaffWork((rows) => rows.map((item) => item.staffId === row.staffId ? { ...item, ...patch } : item));
+  };
+  const addStaffWork = (id: string, startTime: string, endTime: string, fromRegistration = false) => {
+    const staff = staffCandidates.find((row) => row.id === id);
     if (!staff) return setError("スタッフを選択してください。");
     const validTime = (value: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
-    if (!validTime(staffStart) || !validTime(staffEnd)) return setError("スタッフの出勤時刻と退勤時刻を正しく入力してください。");
-    const hours = hoursBetweenQuarter(staffStart, staffEnd);
+    if (!validTime(startTime) || !validTime(endTime)) return setError("スタッフの出勤時刻と退勤時刻を正しく入力してください。");
+    const hours = hoursBetweenQuarter(startTime, endTime);
     if (hours <= 0) return setError("スタッフの出勤時刻と退勤時刻を正しく入力してください。");
     const recordedWork = initial?.staffWork.find((row) => row.staffId === staff.id);
     const currentWork = staffWork.find((row) => row.staffId === staff.id);
-    const rate = staff.status === "trial" ? staff.trialHourlyRate || 0
+    const keepTrialInputs = staff.status === "trial" && (recordedWork?.kind === "trial" || editedTrialStaff.includes(id));
+    const savedRate = keepTrialInputs ? currentWork?.hourlyRate ?? recordedWork?.hourlyRate : undefined;
+    const rate = staff.status === "trial" ? savedRate ?? trialRateOnDate(staff, pos?.businessDate || "")
       : month < STAFF_MONTHLY_RATES_START_MONTH ? recordedWork?.hourlyRate ?? currentWork?.hourlyRate ?? staff.hourlyRate ?? 0
         : staffMonthlyRateForMonth(staff, month);
     if (!Number.isFinite(rate) || rate <= 0) return setError(`${staff.name}の${staff.status === "trial" ? "体入時給" : `${month}月度の時給`}が未設定です。共通フォームで正しい時給を確認してください。`);
     // 勤務を追加し直しても支払実績は再計算しない。明示的に修正した日払いも維持する。
-    const dailyPayment = recordedWork
-      ? currentWork?.dailyPayment ?? recordedWork.dailyPayment
-      : staff.status === "trial" ? floorYen(rate * hours) : currentWork?.dailyPayment ?? 0;
-    setStaffWork((rows) => [...rows.filter((row) => row.staffId !== staff.id), { staffId: staff.id, name: staff.name, kind: staff.status === "trial" ? "trial" : "regular", startTime: staffStart, endTime: staffEnd, hours, hourlyRate: rate, dailyPayment }]);
-    setStaffId(""); setError("");
+    const dailyPayment = staff.status === "trial" && !recordedWork && !keepTrialInputs
+      ? floorYen(rate * hours) : currentWork?.dailyPayment ?? recordedWork?.dailyPayment ?? 0;
+    setStaffWork((rows) => [...rows.filter((row) => row.staffId !== staff.id), { staffId: staff.id, name: staff.name, kind: staff.status === "trial" ? "trial" : "regular", startTime, endTime, hours, hourlyRate: rate, dailyPayment }]);
+    if (!fromRegistration) setStaffId("");
+    setError("");
   };
+  const addStaff = () => addStaffWork(staffId, staffStart, staffEnd);
   const addExpense = () => {
     const trial = castRows.find((row) => row.posCastId === expensePersonId && row.kind === "trial");
     const payee = expenseCategory === "beautyTrial" ? trial?.name || "" : expensePayee.trim();
@@ -625,6 +664,38 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const visibleStage = hasCancelledMapping ? "json" : stage === "preview" && !canSubmitCash ? "cash" : stage;
   const driverRows = driverWork;
 
+  // run完了直後のコールバックには登録前のマスタが残り得る。次の描画で最新の
+  // マスタと営業日・POS行を照合し、成功した1人のデータだけを追加する。
+  const queueTrial = (kind: PendingTrial["kind"], closing: PosClosingV3, result: TrialResult) => {
+    if (registrationBusy || workflowLock || duplicateMessage) return;
+    setPendingTrial({ ...result, kind, businessDate: closing.businessDate, submissionId: closing.submissionId });
+  };
+  useEffect(() => {
+    if (!pendingTrial || busy) return;
+    setPendingTrial(null);
+    const { id, name, rate, businessDate, submissionId, sourceId, startTime, endTime } = pendingTrial;
+    const unavailable = `体入登録後に「${name}」の営業日・対象を確認できませんでした。再登録せず、照合または勤務の選択欄を確認してください。`;
+    if (!pos || jsonReading || workflowLock || duplicateMessage || pos.businessDate !== businessDate || pos.submissionId !== submissionId) {
+      return setError(unavailable);
+    }
+    if (pendingTrial.kind === "cast") {
+      const target = references.find((row) => row.kind === "trial" && row.id === sourceId && row.name === name);
+      if (visibleStage !== "json" || !target || !mappingIssue(target) || trialAssignedElsewhere(target, id)
+        || !candidates(target).some((row) => row.id === id && trialRateOnDate(row, businessDate) === rate)) {
+        return setError(unavailable);
+      }
+      setMapping((current) => ({ ...current, [target.id]: id }));
+      setError("");
+    } else {
+      if (visibleStage !== "details" || !startTime || !endTime || staffWork.some((row) => row.staffId === id)
+        || !staffCandidates.some((row) => row.id === id && row.status === "trial" && row.name === name && trialRateOnDate(row, businessDate) === rate)) {
+        return setError(unavailable);
+      }
+      addStaffWork(id, startTime, endTime, true);
+    }
+    setConfirmedCashKey("");
+  });
+
   const submit = async () => {
     if (!pos || !cash) return;
     if (workflowLock) return setError(workflowLock);
@@ -720,28 +791,76 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       }} />{jsonReading && <small>JSONを検証しています…</small>}</Field>
       {pos && <><div className="summary-strip"><span><small>営業日</small><strong>{pos.businessDate}</strong></span><span><small>総売上</small><strong>{yen.format(pos.sales.totalSales)}</strong></span><span><small>会計</small><strong>{pos.transactions.length}件</strong></span><span><small>勤務</small><strong>{pos.castWork.length}名</strong></span></div>
         <h3>キャストデータ照合</h3><Table headers={["POS名", "区分", "GMSデータ", "状態"]}>{references.map((source) => {
-          const options = candidates(source.kind, source.name);
+          const options = candidates(source);
           const selected = mapping[source.id] || "";
           const issue = mappingIssue(source);
           const savedSnapshot = initialSnapshotFor(source);
           const currentOptionExists = options.some((row) => row.id === selected);
           const unavailable = selected !== "dispatch" && selected !== "" && !currentOptionExists && !savedSnapshot;
           const updateMapping = (value: string) => { setMapping((current) => ({ ...current, [source.id]: value })); setStage("json"); setError(""); };
-          return <tr key={source.id}><td>{source.name}</td><td>{source.kind === "regular" ? "在籍" : source.kind === "trial" ? "体入" : "派遣"}</td><td>{source.kind === "dispatch"
-            ? <select className="input table-input" value={selected} onChange={(e) => updateMapping(e.target.value)}><option value="">選択</option><option value="dispatch">派遣キャストとして処理</option>{unavailable && <option value={selected}>選択済みデータは利用不可</option>}</select>
-            : <select className="input table-input" value={selected} onChange={(e) => updateMapping(e.target.value)}><option value="">一致するデータを選択</option>{savedSnapshot && !currentOptionExists && <option value={savedSnapshot.masterId}>{savedSnapshot.name}（この日次に保存済み・マスタ削除済み）</option>}{unavailable && <option value={selected}>選択済みデータは利用不可（再照合が必要）</option>}{options.map((row) => <option key={row.id} value={row.id}>{row.name}（{row.trialDate || row.hiredAt}）</option>)}{canMapAsDispatch(source.kind) && <option value="dispatch">派遣キャストとして処理（マスタ登録不要）</option>}</select>}</td><td>{issue ? <><StatusPill tone="danger">{selected ? "再照合が必要" : "未照合"}</StatusPill><br /><small>{issue}</small></> : <><StatusPill tone="good">照合済み</StatusPill>{savedSnapshot && !currentOptionExists && <><br /><small>保存済み照合を使用</small></>}</>}</td></tr>;
+          return <tr key={source.id}>
+            <td>{source.name}{hasSameNameTrial(references, source) && <><br /><small>POS ID: {source.id}</small></>}</td>
+            <td>{source.kind === "regular" ? "在籍" : source.kind === "trial" ? "体入" : "派遣"}</td>
+            <td><select className="input table-input" value={selected} disabled={registrationBusy || Boolean(workflowLock || duplicateMessage)} onChange={(e) => updateMapping(e.target.value)}>
+              <option value="">{source.kind === "dispatch" ? "選択" : "一致するデータを選択"}</option>
+              {savedSnapshot && !currentOptionExists && <option value={savedSnapshot.masterId}>{savedSnapshot.name}（この日次に保存済み・マスタ削除済み）</option>}
+              {unavailable && <option value={selected}>選択済みデータは利用不可（再照合が必要）</option>}
+              {options.map((row) => <option key={row.id} value={row.id} disabled={trialAssignedElsewhere(source, row.id)}>
+                {row.name}（{row.status === "trial" ? pos.businessDate : row.hiredAt}）{row.status === "trial" && options.length > 1
+                  ? ` ${row.legalName} / ${yen.format(trialRateOnDate(row, pos.businessDate))} / ID: ${row.id}` : ""}
+              </option>)}
+              {canMapAsDispatch(source.kind) && <option value="dispatch">派遣キャストとして処理{source.kind !== "dispatch" && "（マスタ登録不要）"}</option>}
+            </select></td>
+            <td>{issue ? <><StatusPill tone="danger">{selected ? "再照合が必要" : "未照合"}</StatusPill><br /><small>{issue}</small></>
+              : <><StatusPill tone="good">照合済み</StatusPill>{savedSnapshot && !currentOptionExists && <><br /><small>保存済み照合を使用</small></>}</>}</td>
+          </tr>;
         })}</Table>
+        {!workflowLock && !duplicateMessage && unmatchedTrialTargets.length > 0 && <TrialRegistration
+          kind="cast" businessDate={pos.businessDate} data={data} user={user} busy={registrationBusy} run={run}
+          targets={unmatchedTrialTargets} onRegistered={(result) => queueTrial("cast", pos, result)} />}
         {missingBottles.length > 0 && <><h3>酒代原価未登録</h3><div className="notice error">マスタ未登録のボトルがあります。共通フォームへ登録するか、今回のみの特別原価を入力してください。同じ商品IDでも会計内の注文1件ごとに個別保存します。</div><Table headers={["会計", "区分", "ボトル", "数量", "販売額", "今回のみの単価原価"]}>{missingBottles.map((bottle) => {
           const current = specialCostValue(specialCosts, bottle);
           return <tr key={bottle.sourceKey}><td>{bottle.transaction.tableLabel || bottle.transaction.transactionId}</td><td>{bottle.item.category === "champagneWine" ? "シャンパン・ワイン" : "キープボトル"}</td><td>{bottle.item.label}</td><td>{bottle.item.quantity}</td><td>{yen.format(bottle.item.price * bottle.item.quantity)}</td><td><MoneyInput value={current ?? 0} onChange={(value) => setSpecialCosts((costs) => ({ ...costs, [bottle.sourceKey]: value }))} /></td></tr>;
         })}</Table></>}
-        <button className="button wide-button" disabled={busy || Boolean(workflowLock) || Boolean(duplicateMessage) || !mappingComplete || !costsComplete} title={workflowLock || duplicateMessage || undefined} onClick={createRows}>照合を確定して店舗データ作成へ</button></>}
+        <button className="button wide-button" disabled={registrationBusy || Boolean(workflowLock) || Boolean(duplicateMessage) || !mappingComplete || !costsComplete} title={workflowLock || duplicateMessage || undefined} onClick={createRows}>照合を確定して店舗データ作成へ</button></>}
     </div>}
     {visibleStage === "details" && pos && !workflowLock && <div className="stack section-pad">
       {unmatchedCastDrafts.length > 0 && <div className="notice error"><strong>引継ぎ保留のキャスト入力があります</strong><p>POSキャストID・名前・区分の一致を確認できなかったため、別人への誤転記を防いで元の入力を保留しています。正しいJSONまたは照合内容を確認してください。</p><Table headers={["キャスト", "本指名売上", "場内延長売上", "美容室", "日払い", "立替", "送迎"]}>{unmatchedCastDrafts.map((row) => <tr key={`${row.posCastId}-${row.name}-${row.kind}`}><td>{row.name}<br /><small>{row.kind === "trial" ? "体入" : "在籍"}</small></td><td>{yen.format(row.honShimeiSales)}</td><td>{yen.format(row.jonaiExtensionSales)}</td><td>{yen.format(row.beautyAllowance)}</td><td>{yen.format(row.dailyPayment)}</td><td>{yen.format(row.advancePayment)}</td><td>{yen.format(row.transportFee)}</td></tr>)}</Table><button className="button danger mini" onClick={() => { if (window.confirm("引継ぎ保留のキャスト入力を破棄しますか？破棄した値は現在の再編集画面へ戻せません。")) { setUnmatchedCastDrafts([]); setError(""); } }}>保留入力を確認済みとして破棄</button></div>}
       {invalidTrialBeautyExpenses.length > 0 && <div className="notice error">体入キャストとの紐付けを確認できない美容室手当経費があります。経費一覧から対象行を削除し、現在の体入キャストを選び直してください。</div>}
-      <h3>キャスト出勤・売上・手当控除</h3><Table headers={["キャスト", "勤務", "本指名", "場内", "同伴", "本指名売上", "場内延長売上", "ボトル/ドリンク", "美容室", "日払い", "立替", "送迎"]}>{castRows.map((row) => <tr key={row.posCastId}><td><strong>{row.name}</strong><br /><small>{row.kind === "trial" ? "体入" : "在籍"}</small></td><td>{row.startTime}–{row.endTime}<br />{row.hours}時間</td><td>{row.honShimeiCount}本</td><td>{row.banaiShimeiCount}本</td><td>{row.dohanCount}本</td><td><MoneyInput value={row.honShimeiSales} step={10} onChange={(value) => updateCast(row.posCastId, { honShimeiSales: value })} /></td><td><MoneyInput value={row.jonaiExtensionSales} step={10} onChange={(value) => updateCast(row.posCastId, { jonaiExtensionSales: value })} /></td><td><CastProductSummary row={row} pos={pos} /></td><td>{row.beautyAllowance > 0 && <>{yen.format(row.beautyAllowance)}<br /><small>旧日次入力を保持</small><br /></>}<small>{row.kind === "trial" ? "当日経費で登録" : "美容室手当画面で登録・編集"}</small></td><td><MoneyInput value={row.dailyPayment} onChange={(value) => updateCast(row.posCastId, { dailyPayment: value })} /></td><td><MoneyInput value={row.advancePayment} onChange={(value) => updateCast(row.posCastId, { advancePayment: value })} /></td><td>{yen.format(row.transportFee)}<br /><small>送迎画面で登録・編集</small></td></tr>)}</Table>
-      <h3>スタッフ勤務・日払い</h3><p className="muted compact-text">登録時時給は店舗入力時の保存値です。在籍スタッフの未確定月（2026年9月以降）は月度時給で給与計算します。</p><div className="grid form-row"><Field label="スタッフ"><select className="input" value={staffId} onChange={(e) => setStaffId(e.target.value)}><option value="">選択</option>{staffCandidates.map((row) => <option key={row.id} value={row.id}>{row.name}（{row.status === "trial" ? "体入" : "在籍"}）</option>)}</select></Field><Field label="出勤"><input className="input" type="time" value={staffStart} onChange={(e) => setStaffStart(e.target.value)} /></Field><Field label="退勤"><input className="input" type="time" value={staffEnd} onChange={(e) => setStaffEnd(e.target.value)} /></Field><button className="button compact" onClick={addStaff}>追加</button></div><Table headers={["スタッフ", "区分", "出勤", "退勤", "勤務", "登録時時給", "日払い", "操作"]}>{staffWork.map((row) => <tr key={row.staffId}><td>{row.name}</td><td>{row.kind === "trial" ? "体入" : "在籍"}</td><td>{row.startTime}</td><td>{row.endTime}</td><td>{row.hours}時間</td><td>{yen.format(row.hourlyRate)}</td><td><MoneyInput value={row.dailyPayment} disabled={row.kind === "trial"} onChange={(value) => setStaffWork((rows) => rows.map((item) => item.staffId === row.staffId ? { ...item, dailyPayment: value } : item))} />{row.kind === "trial" && <small>{initial?.staffWork.some((recorded) => recorded.staffId === row.staffId) ? "保存済みの日払い額を保持（時給給与との差額は月次精算）" : "基本給与全額を即日払い"}</small>}</td><td><button className="button danger mini" onClick={() => setStaffWork((rows) => rows.filter((item) => item.staffId !== row.staffId))}>削除</button></td></tr>)}</Table>
+      <h3>キャスト出勤・売上・手当控除</h3>
+      {castRows.some((row) => row.kind === "trial") && <p className="muted compact-text">体入時給はこの営業日分だけ訂正できます。日払いは自動で変わりません。実際の支払額を確認してください。</p>}
+      <Table headers={["キャスト", "勤務", "本指名", "場内", "同伴", "本指名売上", "場内延長売上", "ボトル/ドリンク", "美容室", "日払い", "立替", "送迎"]}>{castRows.map((row) => <tr key={row.posCastId}><td><strong>{row.name}</strong><br /><small>{row.kind === "trial" ? "体入" : "在籍"}</small></td><td>{row.startTime}–{row.endTime}<br />{row.hours}時間
+        {row.kind === "trial" && <label><small>体入時給</small><MoneyInput value={row.hourlyRate} min={1} disabled={registrationBusy}
+          onChange={(hourlyRate) => updateCast(row.posCastId, { hourlyRate, trialRateCorrected: true })} /></label>}
+      </td><td>{row.honShimeiCount}本</td><td>{row.banaiShimeiCount}本</td><td>{row.dohanCount}本</td><td><MoneyInput value={row.honShimeiSales} step={10} onChange={(value) => updateCast(row.posCastId, { honShimeiSales: value })} /></td><td><MoneyInput value={row.jonaiExtensionSales} step={10} onChange={(value) => updateCast(row.posCastId, { jonaiExtensionSales: value })} /></td><td><CastProductSummary row={row} pos={pos} /></td><td>{row.beautyAllowance > 0 && <>{yen.format(row.beautyAllowance)}<br /><small>旧日次入力を保持</small><br /></>}<small>{row.kind === "trial" ? "当日経費で登録" : "美容室手当画面で登録・編集"}</small></td><td><MoneyInput value={row.dailyPayment} onChange={(value) => updateCast(row.posCastId, { dailyPayment: value })} /></td><td><MoneyInput value={row.advancePayment} onChange={(value) => updateCast(row.posCastId, { advancePayment: value })} /></td><td>{yen.format(row.transportFee)}<br /><small>送迎画面で登録・編集</small></td></tr>)}</Table>
+      <h3>スタッフ勤務・日払い</h3>
+      <p className="muted compact-text">登録時時給は店舗入力時の保存値です。在籍スタッフの未確定月（2026年9月以降）は月度時給で給与計算します。</p>
+      <div className="grid form-row">
+        <Field label="スタッフ"><select className="input" value={staffId} onChange={(e) => setStaffId(e.target.value)}>
+          <option value="">選択</option>
+          {staffCandidates.map((row) => <option key={row.id} value={row.id}>
+            {row.name}（{row.status === "trial" ? "体入" : "在籍"}）{row.status === "trial" && staffCandidates.some((other) => other.id !== row.id && other.name === row.name && other.status === "trial")
+              ? ` ${yen.format(trialRateOnDate(row, pos.businessDate))} / ID: ${row.id}` : ""}
+          </option>)}
+        </select></Field>
+        <Field label="出勤"><input className="input" type="time" value={staffStart} onChange={(e) => setStaffStart(e.target.value)} /></Field>
+        <Field label="退勤"><input className="input" type="time" value={staffEnd} onChange={(e) => setStaffEnd(e.target.value)} /></Field>
+        <button className="button compact" disabled={registrationBusy} onClick={addStaff}>追加</button>
+      </div>
+      <Table headers={["スタッフ", "区分", "出勤", "退勤", "勤務", "登録時時給", "日払い", "操作"]}>{staffWork.map((row) => <tr key={row.staffId}>
+        <td>{row.name}</td><td>{row.kind === "trial" ? "体入" : "在籍"}</td><td>{row.startTime}</td><td>{row.endTime}</td><td>{row.hours}時間</td>
+        <td>{row.kind === "trial" ? <label><small>体入時給</small><MoneyInput value={row.hourlyRate} min={1} disabled={registrationBusy}
+          onChange={(hourlyRate) => updateStaff(row, { hourlyRate })} /></label> : yen.format(row.hourlyRate)}</td>
+        <td><MoneyInput value={row.dailyPayment} disabled={registrationBusy} onChange={(dailyPayment) => updateStaff(row, { dailyPayment })} />
+          {row.kind === "trial" && <small>{initial?.staffWork.some((recorded) => recorded.staffId === row.staffId)
+            ? "保存済みの日払い額を保持（時給給与との差額は月次精算）" : "時給訂正後は実際の日払い額を確認してください。"}</small>}</td>
+        <td><button className="button danger mini" disabled={registrationBusy} onClick={() => {
+          setStaffWork((rows) => rows.filter((item) => item.staffId !== row.staffId));
+          setEditedTrialStaff((ids) => ids.filter((id) => id !== row.staffId));
+        }}>削除</button></td>
+      </tr>)}</Table>
+      {!duplicateMessage && <TrialRegistration kind="staff" businessDate={pos.businessDate} data={data} user={user}
+        busy={registrationBusy} run={run} onRegistered={(result) => queueTrial("staff", pos, result)} />}
       <h3>社員日払い</h3>
       <div className="grid form-row"><Field label="社員"><select className="input" value={employeeId} onChange={(event) => setEmployeeId(event.target.value)}><option value="">選択</option>{employeeCandidates.filter((employee) => !employeePayments.some((row) => row.staffId === employee.id)).map((employee) => <option key={employee.id} value={employee.id}>{employee.name}</option>)}</select></Field><Field label="社員日払い額"><MoneyInput value={employeeAmount} onChange={setEmployeeAmount} /></Field><button className="button compact" disabled={busy} onClick={addEmployeePayment}>社員日払いを追加</button></div>
       <Table headers={["社員", "日払い", "操作"]}>{employeePayments.map((row) => <tr key={row.staffId}><td>{row.name}</td><td><MoneyInput value={row.dailyPayment} onChange={(value) => setEmployeePayments((rows) => rows.map((item) => item.staffId === row.staffId ? { ...item, dailyPayment: value } : item))} /></td><td><button className="button danger mini" onClick={() => setEmployeePayments((rows) => rows.filter((item) => item.staffId !== row.staffId))}>削除</button></td></tr>)}</Table>
@@ -749,7 +868,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       <h3>送迎ドライバー・日払い</h3><div className="check-grid">{data.drivers.filter((row) => activeOnBusinessDate(row.hiredAt, row.departedAt)).map((row) => { const selected = driverWork.some((item) => item.driverId === row.id); return <label className="select-card" key={row.id}><input type="checkbox" checked={selected} onChange={(e) => setDriverWork(e.target.checked ? [...driverWork.filter((item) => item.driverId !== row.id), { driverId: row.id, name: row.name, dailyRate: row.dailyRate, dailyPayment: 0 }] : driverWork.filter((item) => item.driverId !== row.id))} /><span>{row.name}<small>日給 {yen.format(row.dailyRate)}</small></span></label>; })}</div><Table headers={["ドライバー", "日給", "日払い", "操作"]}>{driverWork.map((row) => <tr key={row.driverId}><td>{row.name}</td><td>{yen.format(row.dailyRate)}</td><td><MoneyInput value={row.dailyPayment} onChange={(value) => setDriverWork((rows) => rows.map((item) => item.driverId === row.driverId ? { ...item, dailyPayment: value } : item))} /></td><td><button className="button danger mini" onClick={() => setDriverWork((rows) => rows.filter((item) => item.driverId !== row.driverId))}>削除</button></td></tr>)}</Table>
       <h3>当日経費</h3><div className="grid form-row expense-row"><Field label="勘定科目"><select className="input" value={expenseCategory} onChange={(e) => { setExpenseCategory(e.target.value as ExpenseCategory); setExpensePayee(""); setExpensePersonId(""); }}>{Object.entries(expenseLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>{expenseCategory === "beautyTrial" ? <Field label="対象の体入キャスト"><select className="input" value={expensePersonId} onChange={(e) => setExpensePersonId(e.target.value)}><option value="">選択</option>{castRows.filter((row) => row.kind === "trial").map((row) => <option key={row.posCastId} value={row.posCastId}>{row.name}</option>)}</select></Field> : <Field label="支払先"><input className="input" value={expensePayee} onChange={(e) => setExpensePayee(e.target.value)} /></Field>}<Field label="金額"><MoneyInput value={expenseAmount} onChange={setExpenseAmount} /></Field><button className="button compact" onClick={addExpense}>追加</button></div><Table headers={["勘定科目", "支払先", "金額", "操作"]}>{expenses.map((row) => <tr key={row.id}><td>{expenseLabels[row.category]}</td><td>{row.payee}</td><td>{yen.format(row.amount)}</td><td><button className="button danger mini" onClick={() => setExpenses((rows) => rows.filter((item) => item.id !== row.id))}>削除</button></td></tr>)}</Table><div className="right-total">経費総計 <strong>{yen.format(expenseTotal)}</strong></div>
       <h3>派遣・納品書</h3><div className="grid four"><Field label="派遣スタッフ支払"><MoneyInput value={dispatchStaffPayment} onChange={setDispatchStaffPayment} /></Field><Field label="派遣キャスト支払"><MoneyInput value={dispatchCastPayment} onChange={setDispatchCastPayment} /></Field><Field label="派遣手数料"><MoneyInput value={dispatchFee} onChange={setDispatchFee} /></Field><Field label="酒代納品書分"><MoneyInput value={liquorDeliveryAmount} onChange={setLiquorDeliveryAmount} /></Field></div>
-      <div className="actions spread"><button className="button secondary" onClick={() => { setError(""); setStage("json"); }}>入力を保持してキャスト照合へ戻る</button><button className="button" disabled={busy || Boolean(duplicateMessage)} title={duplicateMessage || undefined} onClick={() => { if (duplicateMessage) return setError(duplicateMessage); if (!ensureCurrentReferences()) return; setCastRows((rows) => rows.map((row) => ({ ...row, honShimeiSales: floorTen(row.honShimeiSales), jonaiExtensionSales: floorTen(row.jonaiExtensionSales), dailyPayment: row.kind === "trial" ? floorYen(row.dailyPayment) : row.dailyPayment }))); setError(""); setStage("cash"); }}>店舗データを確認して現金照合へ</button></div>
+      <div className="actions spread"><button className="button secondary" disabled={registrationBusy} onClick={() => { setError(""); setStage("json"); }}>入力を保持してキャスト照合へ戻る</button><button className="button" disabled={registrationBusy || Boolean(duplicateMessage)} title={duplicateMessage || undefined} onClick={() => { if (duplicateMessage) return setError(duplicateMessage); if (!ensureCurrentReferences()) return; setCastRows((rows) => rows.map((row) => ({ ...row, honShimeiSales: floorTen(row.honShimeiSales), jonaiExtensionSales: floorTen(row.jonaiExtensionSales), dailyPayment: row.kind === "trial" ? floorYen(row.dailyPayment) : row.dailyPayment }))); setError(""); setStage("cash"); }}>店舗データを確認して現金照合へ</button></div>
     </div>}
     {visibleStage === "cash" && pos && cash && <div className="stack section-pad">
       <h3>当日現金照合</h3>

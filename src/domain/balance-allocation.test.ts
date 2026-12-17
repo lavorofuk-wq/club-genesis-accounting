@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { CastRecord, DailyCast, DailyClosing, DailyStaffWork, MonthlyAdjustments, StaffRecord, WorkspaceData } from "./gms";
 import { calculateMonthlyAccounting } from "./month-accounting";
 import { allocateBalancePayroll, type BalancePayrollAllocationInput } from "./balance-allocation";
+import { buildStaffPaymentExport } from "./payroll-export";
+import { mergeReconciledDailyCastInputs, normalizeDailyClosing } from "./gms";
 
 const month = "2026-09";
 
@@ -50,6 +52,78 @@ function fixture(closings: DailyClosing[], options: {
 }
 
 describe("収支表の日別給与配分", () => {
+  it.each([false, true])("再体入の本人をまとめ、日別時給・既払いを収支と支払明細へ反映（同月入店 %s）", (hired) => {
+    const trialCast = master({ id: "trial-cast", status: "trial", hiredAt: undefined, hourlyRates: {},
+      trialDate: "2026-09-01", trialHourlyRate: 1_500, trialHourlyRates: { [month]: 2_000 },
+      trialDailyRates: { "2026-09-02": 2_500 }, convertedToCastId: hired ? "cast-1" : undefined });
+    const trialStaff = staffMaster({ id: "trial-staff", status: "trial", hiredAt: undefined, hourlyRate: undefined,
+      trialDate: "2026-09-01", trialHourlyRate: 1_100, trialDailyRates: { "2026-09-02": 1_300 },
+      convertedToStaffId: hired ? "staff-1" : undefined });
+    const casts = [trialCast];
+    const staff = [trialStaff];
+    const days = [
+      closing(1, {
+        casts: [cast({ masterId: trialCast.id, kind: "trial", hourlyRate: 1_500, honShimeiCount: 1,
+          dailyPayment: 6_000, honShimeiSales: 100_000 })],
+        staffWork: [staffWork({ staffId: trialStaff.id, kind: "trial", hourlyRate: 1_100, dailyPayment: 4_400 })],
+        staffDailyPaymentTotal: 4_400,
+      }),
+      closing(2, {
+        casts: [cast({ masterId: trialCast.id, kind: "trial", hourlyRate: 2_500, honShimeiCount: 1,
+          dailyPayment: 10_000, honShimeiSales: 200_000 })],
+        staffWork: [staffWork({ staffId: trialStaff.id, kind: "trial", hourlyRate: 1_350, dailyPayment: 5_200 })],
+        staffDailyPaymentTotal: 5_200,
+      }),
+    ];
+    if (hired) {
+      casts.push(master({ convertedFromTrialId: trialCast.id, hiredAt: "2026-09-03" }));
+      staff.push(staffMaster({ convertedFromTrialId: trialStaff.id, hiredAt: "2026-09-03" }));
+      days.push(closing(3, { casts: [cast()], staffWork: [staffWork()] }));
+    }
+    const { month: targetMonth, results, closings } = fixture(days, { casts, staff });
+    expect(results.castRewards).toHaveLength(1);
+    expect(results.castRewards[0]).toMatchObject({
+      id: hired ? "cast-1" : trialCast.id, trialOnly: !hired, days: hired ? 3 : 2,
+      appliedHourlyRates: hired ? [2_000, 2_500, 3_000] : [2_000, 2_500],
+      hourlyPay: hired ? 30_000 : 18_000, dailyPayment: 16_000, honShimeiBack: hired ? 2_000 : 0,
+    });
+    expect(results.castSalesReports).toHaveLength(1);
+    expect(results.castSalesReports[0].totals.totalSales).toBe(300_000);
+    const input = { month: targetMonth, results, closings, staff };
+    const output = allocateBalancePayroll(input).byDate;
+    expect(output.map((day) => day.castHourly)).toEqual(hired ? [9_000, 11_000, 12_000] : [8_000, 10_000]);
+    expect(output.map((day) => day.employeeGross)).toEqual(hired ? [4_400, 5_400, 6_000] : [4_400, 5_400]);
+    const payments = buildStaffPaymentExport(input).rows;
+    expect(payments).toHaveLength(1);
+    expect(payments[0]).toMatchObject({
+      id: hired ? "staff-1" : trialStaff.id, group: hired ? "regular" : "trial",
+      daily: 9_600, net: hired ? 6_200 : 200, appliedHourlyRates: hired ? [1_100, 1_350, 1_500] : [1_100, 1_350],
+    });
+    expect(payments[0].days?.map((day) => day.dailyPayment)).toEqual(hired ? [4_400, 5_200, 0] : [4_400, 5_200]);
+  });
+
+  it("初日訂正後は再照合・再読込・月次でも日次時給と支払済み額を維持し、同名別人に時給を移さない", () => {
+    const person = master({ status: "trial", trialDate: "2026-09-01", trialHourlyRate: 1_500,
+      trialHourlyRates: { [month]: 2_000 }, trialDailyRates: { "2026-09-02": 2_500 } });
+    const edited = cast({ kind: "trial", hourlyRate: 2_200, trialRateCorrected: true, dailyPayment: 8_800 });
+    const generated = cast({ kind: "trial", hourlyRate: 2_000, dailyPayment: 10_000, hours: 5, endTime: "01:00" });
+    const same = mergeReconciledDailyCastInputs([edited], [generated]).rows[0];
+    expect(same).toMatchObject({ hourlyRate: 2_200, trialRateCorrected: true, dailyPayment: 8_800, hours: 5 });
+    const other = mergeReconciledDailyCastInputs([edited], [{ ...generated, masterId: "other" }]).rows[0];
+    expect(other.trialRateCorrected).toBeUndefined();
+    expect(other.hourlyRate).toBe(2_000);
+    const first = normalizeDailyClosing(closing(1, { casts: [same] }));
+    expect(first.casts[0].trialRateCorrected).toBe(true);
+    const second = closing(2, { casts: [cast({ kind: "trial", hourlyRate: 2_600,
+      trialRateCorrected: true, dailyPayment: 10_000 })] });
+    const input = fixture([first, second], { casts: [person] });
+    expect(input.results.castRewards[0]).toMatchObject({ hourlyPay: 21_400, dailyPayment: 18_800, netPay: 2_600 });
+    expect(allocateBalancePayroll(input).byDate.map((day) => day.castHourly)).toEqual([11_000, 10_400]);
+    const invalid = normalizeDailyClosing(closing(1, { casts: [cast({ trialRateCorrected: true })] }));
+    expect(invalid.casts[0].trialRateCorrected).toBeUndefined();
+    expect(invalid.integrityIssues?.join("")).toContain("体入時給の訂正情報");
+  });
+
   it("給与のない月は空、未承認・差戻し・他月は対象外にする", () => {
     expect(allocateBalancePayroll(fixture([]))).toEqual({ byDate: [] });
     const input = fixture([closing(2), closing(1), closing(3, { status: "returned" }), closing(4, { status: "submitted" }),

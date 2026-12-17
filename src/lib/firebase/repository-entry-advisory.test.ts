@@ -21,6 +21,7 @@ const memory = vi.hoisted(() => {
 });
 
 vi.mock("firebase/database", () => ({
+  query: (reference: unknown) => reference, orderByChild: vi.fn(), equalTo: vi.fn(),
   get: async (reference: { path: string }) => memory.snapshot(reference.path),
   ref: (_database: unknown, path: string) => ({ path }),
   serverTimestamp: () => Date.now(),
@@ -34,7 +35,7 @@ vi.mock("./ready-transaction", () => ({ runReadyTransaction: memory.transaction 
 vi.mock("../client-release", () => ({ assertCurrentClientRelease: vi.fn().mockResolvedValue(undefined) }));
 
 
-import { approveClosing, cancelCastConversion, convertTrialCast, departCast, restoreCast, saveCast } from "./repository";
+import { approveClosing, cancelCastConversion, convertTrialCast, departCast, restoreCast, saveCast, saveStaff, updateTrialDay } from "./repository";
 import type { CastRecord, IntroducerRecord } from "@/domain/gms";
 import type { IntroducerEntryEvent } from "@/domain/month-accounting";
 import { castIntroducerOverrideForMonth, castTrialRateForMonth } from "@/domain/cast-monthly";
@@ -67,11 +68,85 @@ beforeEach(() => {
 });
 
 describe("キャストの月度管理", () => {
-  it("体入時給の月度設定を旧単価と区別して保存する", async () => {
-    await saveCast({ ...trial, trialHourlyRate: 2600 }, user, "2026-09");
+  it("体入時給の変更を拒否し、備考等の編集では旧単価と月別単価を維持する", async () => {
+    await expect(saveCast({ ...trial, trialHourlyRate: 2600 }, user, "2026-09")).rejects.toThrow("共通フォームで変更できません");
+    await saveCast({ ...trial, note: "追加" }, user, "2026-09");
+    expect(getCast(trial.id).trialHourlyRates).toBeUndefined();
+    const old = { ...trial, trialHourlyRates: { "2026-09": 2600 } };
+    memory.write("casts/trial-1", old);
+    await saveCast({ ...old, trialHourlyRate: 2600, note: "編集" }, user, "2026-09");
     const updated = getCast(trial.id);
     expect(updated.trialHourlyRate).toBe(2000);
     expect(castTrialRateForMonth(updated, "2026-10")).toBe(2600);
+  });
+
+  it.each(["op", "shop", "accounting"])("店舗登録の権限と営業日を確認し、共通の新規登録権限は維持する %s", async (role) => {
+    memory.write("users/test-op/role", role);
+    const data = { ...trial, id: undefined, updatedAt: undefined, trialDate: "2026-09-09" };
+    const staff = { name: "新規", status: "trial" as const, trialDate: data.trialDate, trialHourlyRate: 1500 };
+    const castSave = () => saveCast(data, user, "2026-09", data.trialDate);
+    const staffSave = () => saveStaff(staff, user, data.trialDate);
+    if (role === "accounting") {
+      await expect(castSave()).rejects.toThrow("権限");
+      await expect(staffSave()).rejects.toThrow("権限");
+      await expect(updateTrialDay("cast", trial, data.trialDate, 3000, "add", user)).rejects.toThrow("権限");
+      await expect(saveCast(data, user, "2026-09")).resolves.toBeTruthy();
+      await expect(saveStaff(staff, user)).resolves.toBeTruthy();
+      return;
+    }
+    const id = await castSave();
+    expect(getCast(id)).toMatchObject({ name: trial.name, trialDate: data.trialDate, trialHourlyRate: 2000 });
+    expect(memory.read(`staff/${await staffSave()}`)).toMatchObject(staff);
+    await expect(saveCast(data, user, "2026-09", "2026-09-10")).rejects.toThrow("営業日と同じ日付");
+    await expect(saveStaff(staff, user, "2026-09-10")).rejects.toThrow("営業日と同じ日付");
+    memory.write("accountingMonthStates/2026-09", { status: "finalized" });
+    await expect(castSave()).rejects.toThrow("月次確定");
+    await expect(staffSave()).rejects.toThrow("月次確定");
+    await expect(updateTrialDay("cast", trial, data.trialDate, 3000, "add", user)).rejects.toThrow("月次確定");
+  });
+
+  it("日別単価で再体入し、入店・入店取消でも元の体入履歴を保持する", async () => {
+    const date = "2026-09-02";
+    await updateTrialDay("cast", trial, date, 2500, "add", user);
+    const repeated = getCast(trial.id);
+    expect(repeated).toMatchObject({ trialHourlyRate: 2000, trialDailyRates: { [date]: 2500 } });
+    await expect(updateTrialDay("cast", trial, date, 2500, "add", user)).rejects.toThrow("別の端末");
+    await expect(updateTrialDay("cast", repeated, date, 2500, "add", user)).rejects.toThrow("すでに");
+    await expect(saveCast({ ...repeated, trialDate: "2026-09-03" }, user, "2026-09")).rejects.toThrow("初回");
+    await expect(convertTrialCast(trial.id, { ...repeated, hiredAt: trial.trialDate }, user)).rejects.toThrow("最終体入日");
+    const id = await convertTrialCast(trial.id, { ...repeated, hiredAt: date, hourlyRates: { "2026-09": 3000 } }, user, "2026-09");
+    expect(getCast(id).trialDailyRates).toBeUndefined();
+    expect(getCast(trial.id).trialDailyRates).toEqual({ [date]: 2500 });
+    await expect(updateTrialDay("cast", getCast(trial.id), "2026-09-03", 2500, "add", user)).rejects.toThrow("入店済み");
+    await cancelCastConversion(id, getCast(id).updatedAt, user);
+    expect(getCast(trial.id).trialDailyRates).toEqual({ [date]: 2500 });
+  });
+
+  it.each(["submitted", "approved", "returned", "withdrawn"])("日次の本人行を確認して取消し、使用中の体入日は保護する %s", async (status) => {
+    const date = "2026-09-02";
+    await updateTrialDay("cast", trial, date, 2500, "add", user);
+    const repeated = getCast(trial.id);
+    memory.write("history/day", { status, businessDate: date, casts: [{ masterId: trial.id }] });
+    memory.write("users/test-op/role", "accounting");
+    await expect(updateTrialDay("cast", repeated, date, null, "remove", user)).rejects.toThrow("使用中");
+    expect(memory.read("cashManagementLock")).toBeNull();
+    memory.write("history/day", { status, businessDate: date, casts: [{ masterId: "other" }] });
+    await updateTrialDay("cast", repeated, date, null, "remove", user);
+    expect(getCast(trial.id).trialDailyRates).toBeUndefined();
+    expect(getCast(trial.id).trialHourlyRate).toBe(2000);
+    expect(memory.read("cashManagementLock")).toBeNull();
+  });
+
+  it("同月の後続日限定、送信ロック中と入店ロック中は書き込まない", async () => {
+    for (const date of ["2026-09-01", "2026-08-31", "2026-09-31", "2026-10-01"]) {
+      await expect(updateTrialDay("cast", trial, date, 2500, "add", user)).rejects.toThrow();
+    }
+    await expect(updateTrialDay("cast", trial, "2026-09-02", 0, "add", user)).rejects.toThrow("1円以上");
+    memory.write("cashManagementLock", { expiresAt: Date.now() + 60000, operation: "submit" });
+    await expect(updateTrialDay("cast", trial, "2026-09-02", null, "remove", user)).rejects.toThrow("別の端末");
+    memory.write("casts/trial-1/conversionLock", { expiresAt: Date.now() + 60000, operationId: "in-progress" });
+    await expect(updateTrialDay("cast", trial, "2026-09-02", 2500, "add", user)).rejects.toThrow();
+    expect(getCast(trial.id).trialDailyRates).toBeUndefined();
   });
 
   it("翌月の時給と紹介者なしを保存し、採用月の時給・紹介者・顧問料は保持する", async () => {

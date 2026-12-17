@@ -22,6 +22,7 @@ const memory = vi.hoisted(() => {
 });
 
 vi.mock("firebase/database", () => ({
+  query: (reference: unknown) => reference, orderByChild: vi.fn(), equalTo: vi.fn(),
   get: async (reference: { path: string }) => memory.snapshot(reference.path),
   ref: (_database: unknown, path: string) => ({ path }),
   serverTimestamp: () => Date.now(),
@@ -34,7 +35,7 @@ vi.mock("./client", () => ({ database: {}, rootRef: (path = "") => ({ path }) })
 vi.mock("./ready-transaction", () => ({ runReadyTransaction: memory.transaction }));
 vi.mock("../client-release", () => ({ assertCurrentClientRelease: vi.fn().mockResolvedValue(undefined) }));
 
-import { convertTrialStaff, saveStaff, departStaff, restoreStaff, deleteStaff } from "./repository";
+import { convertTrialStaff, saveStaff, departStaff, restoreStaff, deleteStaff, updateTrialDay } from "./repository";
 
 const user = { uid: "test-op" } as User;
 const timestamp = "2026-09-01T12:00:00.000Z";
@@ -148,6 +149,23 @@ describe("スタッフ月度時給の保存・移行", () => {
     await saveStaff({ ...trial, note: "体入備考" }, user);
     expect(memory.read("staff/trial-1")).toMatchObject({ trialHourlyRate: 1603, note: "体入備考" });
     expect(memory.read("staff/trial-1/hourlyRates")).toBeNull();
+  });
+
+  it("再体入したスタッフは最終体入日の翌日から入店でき、時給の変更や取消は日次と分ける", async () => {
+    memory.write("staff/trial-1", trial);
+    const date = "2026-09-09";
+    await updateTrialDay("staff", trial, date, 1800, "add", user);
+    const repeated = { ...(memory.read("staff/trial-1") as StaffRecord), id: trial.id };
+    expect(repeated).toMatchObject({ trialHourlyRate: 1603, trialDailyRates: { [date]: 1800 } });
+    await expect(saveStaff({ ...repeated, trialHourlyRate: 1000 }, user)).rejects.toThrow("共通フォーム");
+    await expect(saveStaff({ ...repeated, trialDate: "2026-09-07" }, user)).rejects.toThrow("初回");
+    await expect(convertTrialStaff(trial.id, { ...repeated, hiredAt: date }, user)).rejects.toThrow("最終体入日の翌日");
+    memory.write("history/day", { businessDate: date, status: "withdrawn", staffWork: { 0: { staffId: trial.id } } });
+    await expect(updateTrialDay("staff", repeated, date, null, "remove", user)).rejects.toThrow("使用中");
+    const id = await convertTrialStaff(trial.id, { ...repeated, hiredAt: "2026-09-10", hourlyRates: { "2026-09": 1700 } }, user);
+    expect(memory.read(`staff/${id}/trialDailyRates`)).toBeNull();
+    expect(memory.read(`staff/${id}/trialDate`)).toBe(date);
+    expect(memory.read("staff/trial-1/trialDailyRates")).toEqual({ [date]: 1800 });
   });
 
   it("体入在籍化は月度時給が必要で、体入元の時給を保存する", async () => {

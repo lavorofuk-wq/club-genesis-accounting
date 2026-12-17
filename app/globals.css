@@ -203,6 +203,20 @@ tbody tr:hover { background: #f8f9f9; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 100; padding: 28px; background: rgba(15,29,36,.58); display: grid; place-items: center; overflow-y: auto; }
 .modal { width: min(760px, 100%); max-height: calc(100vh - 56px); overflow-y: auto; border: 1px solid #9ca9af; border-radius: 3px; background: #fff; padding: 21px; box-shadow: 0 12px 40px rgba(0,0,0,.22); }
 .modal-body { min-width: 0; margin: 0; border: 0; padding: 0; }
+.trial-registration { min-width: 0; padding: 16px; border: 1px solid var(--line); border-left: 3px solid var(--blue); background: var(--paper); }
+.trial-registration h3 { margin: 0 0 12px; font-size: 15px; }
+.trial-registration > .actions { align-items: center; }
+.trial-registration > .actions > .field { max-width: 100%; }
+.trial-context { display: flex; flex-wrap: wrap; gap: 6px 24px; padding: 10px 12px; background: var(--blue-soft); overflow-wrap: anywhere; }
+.trial-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.trial-matches { max-height: 32dvh; overflow: auto; display: grid; gap: 6px; }
+.trial-match, .trial-confirm { display: flex; align-items: center; gap: 10px; cursor: pointer; overflow-wrap: anywhere; }
+.trial-match { padding: 10px 12px; border: 1px solid var(--line-dark); border-radius: 3px; }
+.trial-match:has(:checked) { background: var(--blue-soft); border-color: var(--blue); }
+.trial-match small { display: block; margin-top: 2px; color: #46525a; }
+.trial-match input, .trial-confirm input { flex: none; width: 18px; height: 18px; accent-color: var(--navy); }
+.trial-day-line { display: flex; align-items: center; gap: 8px; min-height: 36px; white-space: nowrap; }
+.trial-day-line + .trial-day-line { border-top: 1px solid var(--line); }
 .ranking-exclusion-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-height: 52vh; overflow-y: auto; margin-top: 14px; }
 .ranking-exclusion-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 11px; border: 1px solid var(--line); border-radius: 3px; cursor: pointer; }
 .ranking-exclusion-row > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
