@@ -2,14 +2,16 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { withoutCastSalesRankingRosterRules } from "./ranking-roster-rules-baseline-helper.mjs";
+import { shopServiceRole, withoutShopServerRules } from "./shop-server-rules-baseline-helper.mjs";
 
-const rules = JSON.parse(await readFile(new URL("../database.rules.json", import.meta.url), "utf8")).rules.$workspace;
+const current = JSON.parse(await readFile(new URL("../database.rules.json", import.meta.url), "utf8")).rules;
+const rules = current.$workspace;
 const rosterRules = rules.accountingMonthSnapshots.$month.$revision.castSalesRankingRoster;
 test("過去指紋の比較前に名簿ルールの全内容を厳密検証し、改変を隠さない", () => {
-  const original = { $workspace: structuredClone(rules) };
+  const original = withoutShopServerRules(current);
   const baseline = withoutCastSalesRankingRosterRules(original);
   assert.equal(Object.hasOwn(baseline.$workspace.accountingMonthSnapshots.$month.$revision, "castSalesRankingRoster"), false);
-  assert.deepEqual(original.$workspace.accountingMonthSnapshots.$month.$revision.castSalesRankingRoster, rosterRules);
+  assert.deepEqual(original.$workspace.accountingMonthSnapshots.$month.$revision.castSalesRankingRoster.entries, rosterRules.entries);
   for (const modify of [
     (node) => { node[".read"] = "true"; },
     (node) => { node[".validate"] = "true"; },
@@ -78,11 +80,11 @@ test("名簿の全階層で本番・devを同じ条件で検証し、個別の�
   }
   check(rosterRules, true);
 });
-test("店舗は確定中の親・旧版・給与を読めず、確定済みの現行名簿だけ読める", () => {
-  const read = (rule, workspace, state, revision) => {
+test("店舗は現行名簿も旧版も直接読めず、店舗サーバーが順位表の集計元を読む", () => {
+  const read = (rule, workspace, state, revision, role = "shop") => {
     if (!rule) return false;
     const root = new Snapshot({
-      users: { operator: { role: "shop" } },
+      users: { operator: { role } },
       [workspace]: { accountingMonthStates: { "2026-10": state } },
     });
     return Boolean(new Function("root", "auth", "$workspace", "$month", "$revision", "return (" + rule + ");")(
@@ -90,12 +92,13 @@ test("店舗は確定中の親・旧版・給与を読めず、確定済みの�
   };
   const closed = { status: "closed", currentSnapshotRevision: 2 };
   for (const workspace of ["accounting-dev", "accounting"]) {
-    assert.equal(read(rosterRules[".read"], workspace, closed, "2"), true);
+    assert.equal(read(rosterRules[".read"], workspace, closed, "2"), false);
     assert.equal(read(rosterRules[".read"], workspace, closed, "1"), false);
     assert.equal(read(rosterRules[".read"], workspace, { ...closed, status: "open" }, "2"), false);
     assert.equal(read(rosterRules[".read"], workspace, { ...closed, status: "closing" }, "2"), false);
     assert.equal(read(rosterRules[".read"], workspace, { ...closed, currentSnapshotRevision: "2" }, "2"), false);
     assert.equal(read(rules.accountingMonthSnapshots[".read"], workspace, closed, "2"), false);
+    assert.equal(read(rules.accountingMonthSnapshots[".read"], workspace, closed, "2", shopServiceRole(workspace)), true);
     const snapshot = rules.accountingMonthSnapshots.$month.$revision;
     assert.equal(Object.hasOwn(snapshot, ".read"), false);
     assert.equal(Object.hasOwn(snapshot.castRewards, ".read"), false);

@@ -2,16 +2,17 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { MonthlyAccountingResults } from "@/domain/month-accounting";
-import { buildCastSalesRanking, filterCastSalesRanking, type CastSalesRankingRoster } from "@/domain/cast-sales-ranking";
+import { buildCastSalesRanking, filterCastSalesRanking, type CastSalesRanking, type CastSalesRankingRoster } from "@/domain/cast-sales-ranking";
 import { Card, Field, Modal, yen } from "./ui";
 import { useUpdateDraftBusy } from "./update-drafts";
 
 type Selection = { month: string; excludedIds: string[]; open: boolean; query: string };
 const emptySelection = (month: string): Selection => ({ month, excludedIds: [], open: false, query: "" });
 
-export function CastSalesRankingExport({ results, roster, month, sourceLabel, disabledReason }: {
+export function CastSalesRankingExport({ results, roster, preparedRanking, month, sourceLabel, disabledReason }: {
   results?: Pick<MonthlyAccountingResults, "castSalesReports" | "castRewards">;
   roster?: CastSalesRankingRoster;
+  preparedRanking?: CastSalesRanking;
   month: string;
   sourceLabel: string;
   disabledReason: string;
@@ -26,12 +27,12 @@ export function CastSalesRankingExport({ results, roster, month, sourceLabel, di
   const revision = useRef(0);
   // クリックの有効性は表示内容だけで判定する。StrictModeのeffect再実行とは分離する。
   const contextRevision = useRef(0);
-  const current = useRef({ results, roster, month, sourceLabel, disabledReason, excludedSignature });
+  const current = useRef({ results, roster, preparedRanking, month, sourceLabel, disabledReason, excludedSignature });
   const previous = current.current;
-  if (previous.results !== results || previous.roster !== roster || previous.month !== month
+  if (previous.results !== results || previous.roster !== roster || previous.preparedRanking !== preparedRanking || previous.month !== month
     || previous.sourceLabel !== sourceLabel || previous.disabledReason !== disabledReason
     || previous.excludedSignature !== excludedSignature) { revision.current += 1; contextRevision.current += 1; }
-  current.current = { results, roster, month, sourceLabel, disabledReason, excludedSignature };
+  current.current = { results, roster, preparedRanking, month, sourceLabel, disabledReason, excludedSignature };
   const renderContextRevision = contextRevision.current;
   const [exporting, setExporting] = useState(false);
   const [notice, setNotice] = useState<{ month: string; error: boolean; text: string }>();
@@ -42,15 +43,15 @@ export function CastSalesRankingExport({ results, roster, month, sourceLabel, di
   }, []);
   const validation = useMemo(() => {
     if (disabledReason) return { error: disabledReason };
-    if (!results) return { error: "出力する月次データを読み込めません。" };
     try {
-      const ranking = buildCastSalesRanking(results, month, roster);
+      const ranking = preparedRanking ?? (results && buildCastSalesRanking(results, month, roster));
+      if (!ranking) return { error: "出力する月次データを読み込めません。" };
       if (!ranking.rows.length) return { ranking, error: "売上順位表に出力する在籍キャストがいません。" };
       return { ranking, error: "" };
     } catch (error) {
-      return { error: error instanceof Error ? error.message : "売上データ・在籍者名簿を確認してください。" };
+      return { error: !preparedRanking && error instanceof Error ? error.message : "売上データ・在籍者名簿を確認してください。" };
     }
-  }, [results, roster, month, disabledReason]);
+  }, [results, roster, preparedRanking, month, disabledReason]);
   const filtered = useMemo(() => validation.ranking ? filterCastSalesRanking(validation.ranking, selected.excludedIds) : undefined,
     [validation.ranking, selected.excludedIds]);
   const exportError = validation.error || (filtered && !filtered.rows.length ? "出力するキャストがいません。除外するキャストの選択を確認してください。" : "");
@@ -108,7 +109,7 @@ export function CastSalesRankingExport({ results, roster, month, sourceLabel, di
       }
       if (active.current) setNotice({ month, error: false, text: `${month}の売上順位表を${filtered.rows.length}名分出力しました。` });
     } catch (error) {
-      if (active.current) setNotice({ month, error: true, text: `売上順位表を出力できませんでした。${error instanceof Error ? error.message : "もう一度お試しください。"}` });
+      if (active.current) setNotice({ month, error: true, text: `売上順位表を出力できませんでした。${!preparedRanking && error instanceof Error ? error.message : "もう一度お試しください。"}` });
     } finally {
       exportingRef.current = false;
       if (active.current) setExporting(false);

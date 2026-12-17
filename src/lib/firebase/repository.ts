@@ -1,5 +1,3 @@
-"use client";
-
 import { get, onValue, serverTimestamp, set, update, ref, query, orderByChild, equalTo } from "firebase/database";
 import type { User } from "firebase/auth";
 import { database, rootRef } from "./client";
@@ -86,6 +84,7 @@ export type CashRevision = {
   beforeUpdatedAt: string;
   beforeStatus: DailyClosing["status"];
   actor: string;
+  shopOperatorUid?: string;
   createdAtMs: number;
   reason: string;
 };
@@ -1081,11 +1080,12 @@ async function requireUser(user: User, roles?: Role[]) {
 export async function userRole(user: User): Promise<Role> {
   const snapshot = await get(ref(database, `users/${user.uid}/role`));
   const role = String(snapshot.val() || "");
+  if (typeof window === "undefined" && role === (process.env.VERCEL_ENV === "production" ? "shopServerMain" : "shopServerDev")) return "shop";
   if (role === "shop" || role === "accounting" || role === "op") return role;
   throw new Error("Firebaseのusers/{uid}/roleにshop、accounting、opのいずれかを設定してください。");
 }
 
-export async function loadWorkspaceData(role?: Role): Promise<AccountingWorkspaceData> {
+export async function loadWorkspaceData(role?: Role, workMonth?: string): Promise<AccountingWorkspaceData> {
   const accountingAccess = role === "accounting" || role === "op";
   const [casts, staff, drivers, introducers, liquor, closings, cashFloat, adjustments, entryEvents, introducerDeletionCommits, introducerMonthEvents, monthStates, monthSnapshots, transportSettings, transportMonths, beautyMonths] = await Promise.all([
     get(rootRef("casts")), get(rootRef("staff")), get(rootRef("drivers")), get(rootRef("introducers")),
@@ -1128,7 +1128,7 @@ export async function loadWorkspaceData(role?: Role): Promise<AccountingWorkspac
   const transportLegacyRemote: Record<string, Record<string, number>> = {};
   // 店舗には旧送迎のみ読み取りを許可し、源泉や経費などの経理入力を取得しない。
   if (!accountingAccess) {
-    const months = [...new Set([...closingRows.map((row) => row.businessDate.slice(0, 7)), ...Object.keys(transportMonthRows), ...monthStateRows.map((row) => row.month)])];
+    const months = workMonth ? [workMonth] : [...new Set([...closingRows.map((row) => row.businessDate.slice(0, 7)), ...Object.keys(transportMonthRows), ...monthStateRows.map((row) => row.month)])];
     await Promise.all(months.map(async (month) => {
       const [inputs, remote] = await Promise.all([
         get(query(rootRef(`accountingAdjustments/${month}/castInputs`), orderByChild("kind"), equalTo("transport"))),
@@ -2406,7 +2406,7 @@ async function assertEmployeePaymentMasters(value: DailyClosing, before: DailyCl
   }
 }
 
-export async function submitClosing(value: DailyClosing, user: User, expectedUpdatedAt?: string) {
+export async function submitClosing(value: DailyClosing, user: User, expectedUpdatedAt?: string, shopOperatorUid?: string) {
   await requireUser(user, ["shop", "op"]);
   if (!value.posSnapshot) throw new Error("POS原本がありません。POS JSONを取り込み直してください。");
   await parsePosClosingV3(value.posSnapshot);
@@ -2429,6 +2429,7 @@ export async function submitClosing(value: DailyClosing, user: User, expectedUpd
     if (before && !expectedUpdatedAt) throw new Error(existingClosingSubmissionMessage(before));
     assertFresh(before, expectedUpdatedAt);
     if (before && before.businessDate !== value.businessDate) throw new Error("再送時に営業日は変更できません。元の営業日データから再編集してください。");
+    if (shopOperatorUid && before && before.status !== "returned") throw new Error("差戻し中の営業日だけ再編集できます。");
     if (before && !["returned", "withdrawn"].includes(before.status)) throw new Error("差戻しまたは取下げ済みのデータだけ再送できます。");
     if (["castInputRevision", "castReturnHandoffId", "castReturnProductAllocation"].some((key) => key in value)) {
       throw new Error("現在は使用できない編集情報が含まれています。店舗の送信済みデータから再編集してください。");
@@ -2491,6 +2492,7 @@ export async function submitClosing(value: DailyClosing, user: User, expectedUpd
           submittedAt: timestamp,
           submittedAtMs: serverOrderTimestamp(),
           submittedBy: user.uid,
+          shopOperatorUid,
           updatedAt: timestamp,
       });
       if (before && operationId) {
@@ -2498,7 +2500,7 @@ export async function submitClosing(value: DailyClosing, user: User, expectedUpd
           schema: 1, dailyId: value.id, businessDate: value.businessDate, operationId,
           cashManagementToken: cashLock.token, beforeCash: before.cash,
           beforeRecordJson: oldRecordForCashRevision(before), beforeUpdatedAt: before.updatedAt,
-          beforeStatus: before.status, actor: user.uid, createdAtMs: serverOrderTimestamp(), reason: revisionReason,
+          beforeStatus: before.status, actor: user.uid, shopOperatorUid, createdAtMs: serverOrderTimestamp(), reason: revisionReason,
         };
         await applyCashRevisionAtomically(value.id, stored, revision);
       } else {

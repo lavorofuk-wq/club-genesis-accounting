@@ -28,6 +28,9 @@ import { loadWorkspaceData, userRole } from "@/lib/firebase/repository";
 import { loadWorkAllowanceMonth } from "@/lib/firebase/work-allowance-refresh";
 import { mergeWorkAllowanceRefresh } from "@/domain/work-allowance-refresh";
 import { CommonForms } from "./common-forms";
+import { shopRequest } from "@/lib/shop-client";
+import type { ShopWorkspace } from "@/domain/shop-data";
+import { ShopRanking } from "./shop-ranking";
 import { StoreWork } from "./store-work";
 import { TransportWork } from "./transport-work";
 import { BeautyAllowanceWork } from "./beauty-allowance-work";
@@ -40,6 +43,7 @@ import { UpdateDraftProvider } from "./update-drafts";
 type View =
   | "home"
   | "store"
+  | "shopRanking"
   | "transport"
   | "beautyAllowance"
   | "approval"
@@ -132,7 +136,7 @@ const viewInfo: Record<
     label: "ホーム",
     title: "業務ダッシュボード",
     description: "店舗・経理・共通データの状況を確認します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
   store: {
     group: "店舗作業",
@@ -154,6 +158,9 @@ const viewInfo: Record<
     title: "美容室手当",
     description: "在籍キャストの出勤日ごとに美容室手当の可否を登録します。",
     roles: ["shop", "op"],
+  },
+  shopRanking: {
+    group: "店舗作業", label: "売上", title: "売上", description: "対象月の売上順位表を出力します。", roles: ["shop"],
   },
   approval: {
     group: "経理作業",
@@ -223,42 +230,42 @@ const viewInfo: Record<
     label: "キャスト",
     title: "キャストデータ",
     description: "在籍・体入・退店キャストを管理します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
   introducers: {
     group: "共通フォーム",
     label: "紹介者",
     title: "紹介者データ",
     description: "紹介者報酬形態と顧問料設定を管理します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
   liquor: {
     group: "共通フォーム",
     label: "酒代原価",
     title: "酒代原価データ",
     description: "ボトルの販売金額と酒代原価を管理します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
   staff: {
     group: "共通フォーム",
     label: "スタッフ",
     title: "スタッフデータ",
     description: "在籍・体入・退店スタッフを管理します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
   drivers: {
     group: "共通フォーム",
     label: "ドライバー",
     title: "送迎ドライバーデータ",
     description: "在籍・退店ドライバーを管理します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
   cash: {
     group: "共通フォーム",
     label: "現金照合設定",
     title: "現金照合データ",
     description: "営業開始時のつり銭金額を設定します。",
-    roles: ["shop", "accounting", "op"],
+    roles: ["accounting", "op"],
   },
 };
 
@@ -268,6 +275,8 @@ export function AccountingApp() {
   const [role, setRole] = useState<Role | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [data, setData] = useState<AccountingWorkspaceData>(emptyData);
+  const [shopWork, setShopWork] = useState<AccountingWorkspaceData>(emptyData);
+  const shopMonth = useRef("");
   const [view, setView] = useState<View>("home");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
@@ -308,6 +317,8 @@ export function AccountingApp() {
         roleRef.current = null;
         setRole(null);
         setData(emptyData);
+        setShopWork(emptyData);
+        shopMonth.current = "";
         setView("home");
         setPageRevision((revision) => revision + 1);
         setNotice({
@@ -317,15 +328,25 @@ export function AccountingApp() {
         return false;
       }
 
+      if (!isCurrentRequest()) return false;
       const roleChanged = roleRef.current !== nextRole;
-      const partial = Boolean(workMonth && !resetPage && !roleChanged && (nextRole === "shop" || nextRole === "op"));
+      const partial = Boolean(workMonth && !resetPage && !roleChanged && nextRole === "op");
+      if (roleChanged) {
+        setData(emptyData); setShopWork(emptyData); setRole(null); roleRef.current = null;
+      }
+      const requestedShopMonth = workMonth || currentMonth();
+      const shopData = nextRole === "shop" ? await shopRequest<ShopWorkspace>("workspace", { month: requestedShopMonth }) : undefined;
+      if (nextRole === "shop" && (!shopData?.store || !shopData.work || shopData.month !== requestedShopMonth)) {
+        throw new Error("店舗データの取得結果が正しくありません。最新データを読み込んでください。");
+      }
       const freshMonth = partial ? await loadWorkAllowanceMonth(workMonth!, nextRole) : undefined;
-      const nextData = freshMonth ? undefined : await loadWorkspaceData(nextRole);
+      const nextData = nextRole === "shop" ? shopData!.store : freshMonth ? undefined : await loadWorkspaceData(nextRole);
       if (!isCurrentRequest()) return false;
       roleRef.current = nextRole;
       setRole(nextRole);
-      if (roleChanged) setData(emptyData);
-      setView((currentView) => viewInfo[currentView].roles.includes(nextRole) ? currentView : "home");
+      setShopWork(shopData?.work ?? emptyData);
+      shopMonth.current = shopData?.month || "";
+      setView((currentView) => viewInfo[currentView].roles.includes(nextRole) ? currentView : nextRole === "shop" ? "store" : "home");
       if (freshMonth) setData((current) => mergeWorkAllowanceRefresh(current, freshMonth));
       else setData(nextData!);
       workRefreshRef.current = { month: freshMonth?.month, required: false };
@@ -345,7 +366,8 @@ export function AccountingApp() {
   }, []);
 
   const ensureWorkMonth = useCallback((month: string) => {
-    if (!workRefreshRef.current.month || workRefreshRef.current.month === month || runLockRef.current) return;
+    const active = roleRef.current === "shop" ? shopMonth.current : workRefreshRef.current.month;
+    if (!active || active === month || runLockRef.current) return;
     workRefreshRef.current.required = true;
     void reload(undefined, undefined, undefined, false, month);
   }, [reload]);
@@ -365,6 +387,8 @@ export function AccountingApp() {
         roleRef.current = null;
         setRole(null);
         setData(emptyData);
+        setShopWork(emptyData);
+        shopMonth.current = "";
         setView("home");
         setNotice(null);
         return;
@@ -372,6 +396,8 @@ export function AccountingApp() {
       roleRef.current = null;
       setRole(null);
       setData(emptyData);
+      setShopWork(emptyData);
+      shopMonth.current = "";
       setView("home");
       setNotice(null);
       await reload(undefined, next, authEpoch, true);
@@ -385,6 +411,8 @@ export function AccountingApp() {
       roleRef.current = null;
       setRole(null);
       setData(emptyData);
+      setShopWork(emptyData);
+      shopMonth.current = "";
       setView("home");
       setNotice({
         kind: "error",
@@ -404,6 +432,8 @@ export function AccountingApp() {
         roleRef.current = null;
         setRole(null);
         setData(emptyData);
+        setShopWork(emptyData);
+        shopMonth.current = "";
         setView("home");
         setNotice({
           kind: "error",
@@ -478,7 +508,7 @@ export function AccountingApp() {
   const info = permitted ? viewInfo[view] : viewInfo.home;
   const navigateTo = async (nextView: View) => {
     if (busy || runLockRef.current) return;
-    if (nextView === view) return;
+    if (nextView === view || !viewInfo[nextView].roles.includes(role)) return;
     if (pageDirty && !window.confirm("未保存の入力があります。破棄して別のページへ移動しますか？")) return;
     // 当月だけ更新した状態を、経理・他月の画面へそのまま渡さない。
     if (workRefreshRef.current.month || workRefreshRef.current.required) {
@@ -515,7 +545,7 @@ export function AccountingApp() {
       if (!await reload(undefined, user, actorEpoch, false, workMonth)) {
         if (isCurrentActor()) {
           workRefreshRef.current.required = true;
-          setNotice({ kind: "error", text: "保存は完了しましたが、最新の保存結果を読み込めませんでした。再保存せず「最新データを読込」で確認してください。入力は保持しています。" });
+          setNotice({ kind: "error", text: "保存は完了しましたが、最新の保存結果を読み込めませんでした。再保存せず「最新データを読込」で確認してください。" + (role === "shop" && view === "store" ? "" : "入力は保持しています。") });
         }
         return false;
       }
@@ -555,7 +585,7 @@ export function AccountingApp() {
   const mutationDisabled = busy || workRefreshRef.current.required || release.status !== "current";
 
   return (
-    <UpdateDraftProvider userId={user.uid} environment={environmentRoot()} view={view} onRestoreView={(restored) => {
+    <UpdateDraftProvider userId={user.uid} environment={role === "shop" ? environmentRoot() + "-shop-v2" : environmentRoot()} view={view} onRestoreView={(restored) => {
       if (!Object.hasOwn(viewInfo, restored) || !viewInfo[restored as View].roles.includes(role)) throw new Error("退避された画面への権限を確認できません。入力は退避したままです。");
       if (busy || runLockRef.current || workRefreshRef.current.month || workRefreshRef.current.required) throw new Error("最新データを読み込んでから入力を復元してください。退避した入力は保持しています。");
       setView(restored as View);
@@ -574,12 +604,12 @@ export function AccountingApp() {
           <small>GENESIS Management System</small>
         </div>
         <nav>
-          <button
+          {viewInfo.home.roles.includes(role) && <button
             className={view === "home" ? "active" : ""}
             onClick={() => navigateTo("home")}
           >
             ホーム
-          </button>
+          </button>}
           {(["店舗作業", "経理作業", "共通フォーム"] as const).map((group) => {
             const rows = (Object.keys(viewInfo) as View[]).filter(
               (key) =>
@@ -653,14 +683,15 @@ export function AccountingApp() {
               {view === "home" && (
                 <Dashboard data={data} role={role} onNavigate={navigateTo} />
               )}
+              {view === "shopRanking" && role === "shop" && <ShopRanking key={pageRevision} busy={mutationDisabled} />}
               {view === "store" && (
-                <StoreWork key={`store:${pageRevision}`} data={data} user={user} busy={mutationDisabled} run={run} onDirtyChange={setPageDirty} />
+                <StoreWork shop={role === "shop"} key={`store:${pageRevision}`} data={data} user={user} busy={mutationDisabled} run={run} onDirtyChange={setPageDirty} />
               )}
               {view === "transport" && (
-                <TransportWork key={`transport:${pageRevision}`} data={data} user={user} busy={mutationDisabled} run={run} onDirtyChange={setPageDirty} onScopeChange={ensureWorkMonth} />
+                <TransportWork key={`transport:${pageRevision}`} shop={role === "shop"} data={role === "shop" ? shopWork : data} user={user} busy={mutationDisabled} run={run} onDirtyChange={setPageDirty} onScopeChange={ensureWorkMonth} />
               )}
               {view === "beautyAllowance" && (
-                <BeautyAllowanceWork key={`beautyAllowance:${pageRevision}`} data={data} user={user} busy={mutationDisabled} run={run} onDirtyChange={setPageDirty} onScopeChange={ensureWorkMonth} />
+                <BeautyAllowanceWork key={`beautyAllowance:${pageRevision}`} shop={role === "shop"} data={role === "shop" ? shopWork : data} user={user} busy={mutationDisabled} run={run} onDirtyChange={setPageDirty} onScopeChange={ensureWorkMonth} />
               )}
               {commonSection && (
                 <CommonForms

@@ -43,6 +43,22 @@ export function castIntroducerOverrideForMonth(cast: CastRecord | undefined, mon
   return applicable ? settings[applicable] : undefined;
 }
 
+/** 新しい日次の照合時に保存する紹介条件。月度指定がなければ紹介者マスタから取得する。 */
+export function dailyCastIntroducer(cast: CastRecord | undefined, month: string, introducers: WorkspaceData["introducers"]): IntroducerTerms | undefined {
+  if (!cast) return undefined;
+  const monthly = castIntroducerOverrideForMonth(cast, month);
+  if (monthly !== undefined) return monthly && introducers.some((row) => row.id === monthly.id) ? monthly : undefined;
+  const intro = introducers.find((row) => row.id === cast.introducerId);
+  if (!intro) return undefined;
+  return {
+    id: intro.id, name: intro.name, feeType: intro.feeType,
+    attendanceAdvisoryEnabled: intro.attendanceAdvisoryEnabled,
+    entryAdvisoryEnabled: intro.entryAdvisoryEnabled,
+    attendanceAdvisoryFee: intro.attendanceAdvisoryEnabled ? cast.attendanceAdvisoryFee || 0 : 0,
+    entryAdvisoryFee: intro.entryAdvisoryEnabled ? cast.entryAdvisoryFee || 0 : 0,
+  };
+}
+
 export function castSharedIntroducerMemberForMonth(cast: CastRecord, month: string, casts: readonly CastRecord[]): CastRecord {
   if (cast.status !== "trial" || !cast.convertedToCastId) return cast;
   const target = casts.find((row) => row.id === cast.convertedToCastId);

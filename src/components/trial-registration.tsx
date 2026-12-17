@@ -1,5 +1,7 @@
 "use client";
 
+import { shopRequest } from "@/lib/shop-client";
+import type { ShopTrialMatch } from "@/domain/shop-data";
 import { useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import { hoursBetweenQuarter, type WorkspaceData } from "@/domain/gms";
@@ -12,6 +14,8 @@ import { useRecoverableState } from "./update-drafts";
 
 type Target = { id: string; name: string };
 type Props = {
+  shop?: boolean;
+  draftState?: TrialDraftState;
   kind: "cast" | "staff";
   businessDate: string;
   data: WorkspaceData;
@@ -21,7 +25,7 @@ type Props = {
   targets?: Target[];
   onRegistered: (result: { id: string; name: string; rate: number; sourceId?: string; startTime?: string; endTime?: string }) => void;
 };
-type Draft = {
+export type TrialDraft = {
   mode: "new" | "repeat";
   target?: Target;
   name: string;
@@ -34,43 +38,67 @@ type Draft = {
   search?: string;
   chosen?: { id: string; updatedAt: string };
 };
+type TrialDraftState = ReturnType<typeof useRecoverableState<TrialDraft | null>>;
 
 export function TrialRegistration(props: Props) {
-  return <RegistrationForDay key={props.kind + props.businessDate} {...props} />;
+  return props.draftState
+    ? <RegistrationForDay key={props.kind + props.businessDate} {...props} draftState={props.draftState} />
+    : <LocalRegistration key={props.kind + props.businessDate} {...props} />;
 }
 
-function RegistrationForDay({ kind, businessDate: date, data, user, busy, run, targets = [], onRegistered }: Props) {
+function LocalRegistration(props: Props) {
+  const state = useRecoverableState<TrialDraft | null>(`${props.shop ? "store.shop" : "store"}.trial.${props.kind}.${props.businessDate}`, null);
+  return <RegistrationForDay {...props} draftState={state} />;
+}
+
+function RegistrationForDay({ shop, draftState, kind, businessDate: date, data, user, busy, run, targets = [], onRegistered }: Props & { draftState: TrialDraftState }) {
   const cast = kind === "cast";
   const label = cast ? "キャスト" : "スタッフ";
   const month = date.slice(0, 7);
   const [targetId, setTargetId] = useState("");
-  const [draft, setDraft] = useRecoverableState<Draft | null>(`store.trial.${kind}.${date}`, null);
+  const [draft, setDraft] = draftState;
   const submitting = useRef(false);
+  const [remote, setRemote] = useState<ShopTrialMatch[]>([]);
+  const [loading, setLoading] = useState(false);
+  const returned = data.closings.find(row => row.businessDate === date && row.status === "returned");
+  const scope = { kind, businessDate: date, closingId: returned?.id, expectedUpdatedAt: returned?.updatedAt };
   const [error, setError] = useState("");
   const target = targets.length === 1 ? targets[0] : targets.find((item) => item.id === targetId);
   const people = cast ? data.casts : data.staff;
   const searching = draft?.mode === "repeat";
   const matches = searching && draft.search && (!cast || draft.search === draft.target?.name)
-    ? findRepeatTrials(people, draft.search, date) : [];
+    ? shop ? remote.map(row => row.person).filter(p => p.name === draft.search) : findRepeatTrials(people, draft.search, date) : [];
   const chosen = matches.find((p) => p.id === draft?.chosen?.id && p.updatedAt === draft?.chosen?.updatedAt);
   const staleTarget = cast && draft && !targets.some((t) => t.id === draft.target?.id && t.name === draft.target.name);
-  const begin = (mode: Draft["mode"]) => {
+  const begin = (mode: TrialDraft["mode"]) => {
     if (busy || (cast && !target)) return;
     setError("");
+    setRemote([]);
     setDraft({ mode, target, name: mode === "new" && target ? target.name : "", legalName: "", note: "",
       introducerId: "", rate: 0, startTime: "20:00", endTime: "02:00" });
   };
-  const change = (patch: Partial<Draft>) => {
+  const change = (patch: Partial<TrialDraft>) => {
     setDraft((old) => old ? { ...old, ...patch } : null);
     setError("");
   };
-  const previous = (person: TrialPerson) => trialHistory(person, data.closings).filter((day) => day.date < date).at(-1);
+  const previous = (person: TrialPerson) => shop ? remote.find(r => r.person.id === person.id)?.previous : trialHistory(person, data.closings).filter((day) => day.date < date).at(-1);
   const choose = (person: TrialPerson) => {
     change({ chosen: { id: person.id, updatedAt: person.updatedAt }, rate: previous(person)?.rate ?? 0 });
   };
-  const search = () => {
-    if (!draft || busy) return;
-    change({ search: draft.name.trim(), chosen: undefined, rate: 0 });
+  const search = async () => {
+    if (!draft || busy || loading) return;
+    const name = draft.name.trim();
+    if (shop && name && (!cast || name === draft.target?.name)) {
+      setLoading(true);
+      setRemote([]);
+      try {
+        setRemote(await shopRequest<ShopTrialMatch[]>("trialSearch", { ...scope, name }));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "検索できませんでした。");
+        return;
+      } finally { setLoading(false); }
+    }
+    change({ search: name, chosen: undefined, rate: 0 });
   };
   const save = async () => {
     if (!draft || busy || staleTarget || submitting.current) return;
@@ -82,7 +110,7 @@ function RegistrationForDay({ kind, businessDate: date, data, user, busy, run, t
     if (!Number.isSafeInteger(rate) || rate <= 0) return setError("体入時給は1円以上の整数を入力してください。");
     if (!cast && (![startTime, endTime].every((time) => /^([01]\d|2[0-3]):[0-5]\d$/.test(time))
       || hoursBetweenQuarter(startTime, endTime) <= 0)) return setError("出勤時刻と退勤時刻を確認してください。");
-    if (!searching && people.some((p) => p.status === "trial" && !p.deletedAt && p.name === name
+    if (!shop && !searching && people.some((p) => p.status === "trial" && !p.deletedAt && p.name === name
       && p.trialDate?.startsWith(month) && (p.trialDate <= date || hasTrialDay(p, date)))) {
       if (!window.confirm(`今月は同名の体入記録があります。同じ方の再体入は「2回目以降の${label}を検索」から登録してください。\n別人として「${name}」を新規登録しますか？`)) return;
     }
@@ -91,7 +119,24 @@ function RegistrationForDay({ kind, businessDate: date, data, user, busy, run, t
       let id = "";
       const ok = await run(async () => {
         try {
-          if (chosen) {
+          if (shop) {
+            if (chosen) {
+              id = await shopRequest<string>("trialRepeat", { ...scope, name, rate, personId: chosen.id, personVersion: chosen.updatedAt });
+            } else {
+              const register = (distinct: boolean) => shopRequest<{ id?: string; duplicate?: boolean }>("trialNew", {
+                ...scope, name, rate, distinct, legalName: draft.legalName.trim(), note: draft.note.trim(), introducerId: draft.introducerId,
+              });
+              let result = await register(false);
+              if (result.duplicate) {
+                if (!window.confirm("同じ月に同名の体入記録があります。同じ方は再体入検索から登録してください。別人として新規登録しますか？")) {
+                  throw new Error("新規登録を取り消しました。");
+                }
+                result = await register(true);
+              }
+              if (!result.id) throw new Error("登録結果を確認できません。");
+              id = result.id;
+            }
+          } else if (chosen) {
             await updateTrialDay(kind, chosen, date, rate, "add", user);
             id = chosen.id;
           } else {
@@ -131,7 +176,7 @@ function RegistrationForDay({ kind, businessDate: date, data, user, busy, run, t
       <button type="button" className="button" disabled={!canRegister} onClick={() => begin("new")}>新規体入{label}を登録</button>
       <button type="button" className="button secondary" disabled={!canRegister} onClick={() => begin("repeat")}>2回目以降の{label}を検索</button>
     </div>
-    {draft && <Modal title={searching ? `2回目以降の${label}を検索` : `体入${label}登録`} disabled={busy} onClose={() => setDraft(null)}>
+    {draft && <Modal title={searching ? `2回目以降の${label}を検索` : `体入${label}登録`} disabled={busy || loading} onClose={() => setDraft(null)}>
       <form className="stack" onSubmit={(event) => { event.preventDefault(); if (searching && !chosen) search(); else void save(); }}>
         <div className="trial-context"><span>体入日 <strong>{date}</strong></span>{draft.target && <span>POS名 <strong>{draft.target.name}</strong></span>}</div>
         {staleTarget && <div role="alert" className="notice error">未照合の対象が変わりました。閉じて選択し直してください。</div>}
@@ -146,12 +191,12 @@ function RegistrationForDay({ kind, businessDate: date, data, user, busy, run, t
             ? "POS名と一致するキャスト名を入力してください。" : `${month}月度に、再体入を登録できる同名の${label}はいません。`}</p>}
           {matches.length > 0 && <div className="trial-matches">{matches.map((row) => {
             const prev = previous(row);
-            const intro = "legalName" in row ? castIntroducerForDisplay(row, month, data) : undefined;
+            const intro = shop ? remote.find(p => p.person.id === row.id)?.introducer : "legalName" in row ? castIntroducerForDisplay(row, month, data)?.name : undefined;
             return <label key={row.id} className="trial-match">
               <input type="radio" name="trial-person" checked={chosen?.id === row.id} onChange={() => choose(row)} />
               <span><strong>{row.name}</strong>{"legalName" in row && <>　{row.legalName}</>}
                 <small>前回 {prev?.date}　体入時給 {yen.format(prev?.rate || 0)}</small>
-                {"legalName" in row && <small>紹介者 {intro?.name || "なし"}</small>}
+                {"legalName" in row && <small>紹介者 {intro || "なし"}</small>}
                 {row.note && <small>{row.note}</small>}{matches.length > 1 && <small>識別ID {row.id}</small>}
               </span>
             </label>;

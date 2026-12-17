@@ -19,7 +19,7 @@ class Snapshot {
   hasChildren(keys = []) { const value = this.val(); return value !== null && typeof value === "object" && Object.keys(value).length > 0 && keys.every((key) => this.child(key).exists()); }
 }
 function check(rule, oldTree, newTree, path, role = "op", field = "") {
-  const old = structuredClone(oldTree); old.users = { user: { role } };
+  const old = structuredClone(oldTree); old.users = { ...old.users, user: { role } };
   const expression = rule.replaceAll(".matches(", ".match(").replaceAll(".beginsWith(", ".startsWith(");
   const evaluate = new Function("root", "data", "newData", "auth", "now", "$workspace", "$id", "$field", "$operationId", `return Boolean(${expression});`);
   return evaluate(new Snapshot(old), new Snapshot(old, path.split("/")), new Snapshot(newTree, path.split("/")), { uid: "user" }, now, "accounting-dev", id, field, operationId);
@@ -165,11 +165,12 @@ test("新送信は有効な対象id・owner・token一致のcash lockを要求�
   }
 });
 
-test("cash lockは店舗・OPだけ取得でき、有効ロックの上書きやTTL延長を拒否する", () => {
+test("送信のcash lockは該当する店舗サーバー・OPだけ取得でき、有効ロックの上書きやTTL延長を拒否する", () => {
   const path = "accounting-dev/cashManagementLock";
   const next = { "accounting-dev": { cashManagementLock: activeLock() } };
   const old = { "accounting-dev": {} };
-  for (const role of ["shop", "op"]) assert.equal(check(rules.cashManagementLock[".write"], old, next, path, role), true);
+  for (const role of ["shopServerDev", "op"]) assert.equal(check(rules.cashManagementLock[".write"], old, next, path, role), true);
+  for (const role of ["shop", "shopServerMain"]) assert.equal(check(rules.cashManagementLock[".write"], old, next, path, role), false);
   assert.equal(check(rules.cashManagementLock[".write"], old, next, path, "accounting"), false);
   assert.equal(check(rules.cashManagementLock[".write"], next, next, path), false);
   assert.equal(check(rules.cashManagementLock[".validate"], old, next, path), true);
@@ -264,6 +265,51 @@ function audited() {
 }
 const auditPath = `accounting-dev/cashRevisions/${id}/${operationId}`;
 const auditRules = rules.cashRevisions.$id.$operationId;
+
+test("店舗サーバーからの新規送信と差戻し再送には、店舗の実操作者とサーバー本人の両方が必要", () => {
+  for (const retry of [false, true]) {
+    const { old, next } = retry ? audited() : trees();
+    old.users = { shop_1: { role: "shop" }, shop_2: { role: "shop" }, book: { role: "accounting" } };
+    const record = next["accounting-dev"].history[id];
+    const revision = next["accounting-dev"].cashRevisions?.[id]?.[operationId];
+    const write = (role = "shopServerDev") => check(rules.history.$id[".write"], old, next, historyPath, role);
+    const audit = (role = "shopServerDev") => check(auditRules[".write"], old, next, auditPath, role);
+    if (revision) revision.shopOperatorUid = "shop_1";
+    for (const uid of [undefined, 12, "unknown", "book", "user", "shop_1/path"]) {
+      record.shopOperatorUid = uid;
+      assert.equal(write(), false, String(uid));
+    }
+    record.shopOperatorUid = "shop_1";
+    assert.equal(write(), true);
+    for (const role of ["shop", "shopServerMain", "accounting"]) {
+      assert.equal(write(role), false, role);
+      if (revision) assert.equal(audit(role), false, role);
+    }
+    record.submittedBy = "shop_1";
+    assert.equal(write(), false);
+    record.submittedBy = "user";
+    for (const status of ["approved", "withdrawn", "returned"]) {
+      record.status = status;
+      assert.equal(write(), false, status);
+    }
+    if (!revision) continue;
+    record.status = "submitted";
+    assert.equal(audit(), true);
+    assert.equal(check(auditRules[".validate"], old, next, auditPath, "shopServerDev"), true);
+    for (const role of ["op", "accounting", "shop", "shopServerMain", "shopServerDev"]) {
+      assert.equal(check(auditRules.$field[".validate"], old, next, auditPath + "/shopOperatorUid", role, "shopOperatorUid"),
+        role === "shopServerDev", role);
+    }
+    for (const uid of [undefined, "shop_2", "book"]) {
+      revision.shopOperatorUid = uid;
+      assert.equal(audit(), false);
+    }
+    revision.shopOperatorUid = "shop_1";
+    old["accounting-dev"].history[id].status = revision.beforeStatus = "withdrawn";
+    assert.equal(write(), false);
+    assert.equal(audit(), false);
+  }
+});
 
 test("再送の本体と監査の同時保存だけを許可する双方向リンク", () => {
   const result = audited();

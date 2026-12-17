@@ -87,7 +87,8 @@ test("紹介者削除・再設定履歴は権限・月・版・操作者・内�
   const eventRules = databaseRules.introducerMonthEvents;
   const writeRule = eventRules.$month.$castId[".write"];
   const validateRule = eventRules.$month.$castId[".validate"];
-  assert.match(eventRules[".read"], /role.*shop.*accounting.*op/);
+  assert.match(eventRules[".read"], /role.*shopServerDev.*shopServerMain.*accounting.*op/);
+  assert.doesNotMatch(writeRule, /shop/);
   assert.match(writeRule, /\$month\.matches/);
   assert.match(writeRule, /accountingFinalizeLock/);
   assert.match(writeRule, /state'\)\.val\(\) === 'deleted'/);
@@ -178,9 +179,10 @@ test("未承認日次の完全削除は権限・状態・版・月次状態を�
 
   assert.match(claimWriteRule, /!newData\.exists\(\) \|\| \$key\.matches\(\/\^\[0-9a-f\]\{64\}\$\//);
   assert.match(claimValidateRule, /!newData\.exists\(\) \|\| \(\$key\.matches\(\/\^\[0-9a-f\]\{64\}\$\//);
-  assert.match(readRule, /role'\)\.val\(\) === 'shop'/);
+  assert.match(readRule, /'shopServerDev'.*'shopServerMain'/);
   assert.match(readRule, /role'\)\.val\(\) === 'op'/);
-  assert.match(writeRule, /role'\)\.val\(\) === 'shop'.*role'\)\.val\(\) === 'op'/);
+  assert.match(writeRule, /role'\)\.val\(\) === 'op'/);
+  assert.doesNotMatch(writeRule, /shop/);
   assert.match(writeRule, /accountingFinalizeLock/);
   assert.match(writeRule, /history.*status'\)\.val\(\) === 'submitted'/);
   assert.match(writeRule, /history.*status'\)\.val\(\) === 'returned'/);

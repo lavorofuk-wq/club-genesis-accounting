@@ -37,8 +37,11 @@ vi.mock("@/lib/firebase/client", () => ({
 }));
 vi.mock("@/lib/firebase/repository", () => ({ loadWorkspaceData: vi.fn(), userRole: vi.fn() }));
 vi.mock("@/lib/firebase/work-allowance-refresh", () => ({ loadWorkAllowanceMonth: vi.fn() }));
+vi.mock("@/lib/shop-client", () => ({ shopRequest: vi.fn() }));
 vi.mock("./common-forms", () => ({ CommonForms: () => null }));
 vi.mock("./store-work", () => ({ StoreWork: () => null }));
+vi.mock("./shop-ranking", () => ({ ShopRanking: () => null }));
+vi.mock("./transport-work", () => ({ TransportWork: () => null }));
 vi.mock("./beauty-allowance-work", () => ({ BeautyAllowanceWork: () => null }));
 vi.mock("./accounting-forms", () => ({ AccountingForms: () => null }));
 vi.mock("./client-update", () => ({
@@ -48,11 +51,17 @@ vi.mock("./client-update", () => ({
 vi.mock("./update-drafts", () => ({ UpdateDraftProvider: () => null }));
 import { AccountingApp } from "./accounting-app";
 import { AccountingForms } from "./accounting-forms";
+import { CommonForms } from "./common-forms";
+import { StoreWork } from "./store-work";
+import { ShopRanking } from "./shop-ranking";
+import { TransportWork } from "./transport-work";
 import { BeautyAllowanceWork } from "./beauty-allowance-work";
+import { currentMonth } from "./ui";
 import { UpdateDraftProvider } from "./update-drafts";
 import { auth } from "@/lib/firebase/client";
 import { loadWorkspaceData, userRole } from "@/lib/firebase/repository";
 import { loadWorkAllowanceMonth } from "@/lib/firebase/work-allowance-refresh";
+import { shopRequest } from "@/lib/shop-client";
 
 type Element = ReactElement<Record<string, any>>; // テストで JSX のイベントを呼び出す。
 function elements(node: ReactNode): Element[] {
@@ -69,16 +78,81 @@ function find(node: ReactNode, predicate: (element: Element) => boolean) {
 const button = (node: ReactNode, label: string) => find(node, (item) => item.type === "button" && item.props.children === label);
 const provider = (node: ReactNode) => find(node, (item) => item.type === UpdateDraftProvider);
 const accounting = (node: ReactNode) => find(node, (item) => item.type === AccountingForms);
+const navigation = (node: ReactNode) => elements(find(node, (item) => item.type === "nav"))
+  .filter((item) => item.type === "button").map((item) => item.props.children);
+const hook = { data: 3, shopWork: 4, notice: 8, authEpoch: 12, workRefresh: 16 };
 function seed(role: Role, view = "home", dirty = false, busy = false) {
   const data = { closings: [] } as unknown as AccountingWorkspaceData;
-  hooks.values = [{ uid: "accounting-user", email: "accounting@example.test" }, role, true, data, view, busy, null, 0, dirty];
+  hooks.values = [{ uid: "accounting-user", email: "accounting@example.test" }, role, true, data,
+    { closings: [] }, { current: "" }, view, busy, null, 0, dirty];
 }
 function render() { hooks.cursor = 0; return AccountingApp(); }
 beforeEach(() => {
   hooks.values = []; hooks.cursor = 0; hooks.production = true; hooks.releaseStatus = "current";
+  vi.mocked(shopRequest).mockReset();
   vi.stubGlobal("window", { confirm: vi.fn(() => true) });
 });
 afterEach(() => { vi.unstubAllGlobals(); });
+
+describe.each([true, false])("店舗専用の画面分離（本番=%s）", (production) => {
+  beforeEach(() => { hooks.production = production; });
+  const storeTabs = ["営業日データ作成", "送迎", "美容室手当"];
+  const accountingTabs = ["受信・承認", "キャストデータ入力", "キャスト売上", "キャスト報酬", "紹介者支払", "スタッフ給与", "ドライバー給与", "経費", "収支"];
+  const commonTabs = ["キャスト", "紹介者", "酒代原価", "スタッフ", "ドライバー", "現金照合設定"];
+
+  it("店舗は営業日・送迎・美容室・売上だけを表示し、売上画面には順位表以外のデータを渡さない", async () => {
+    seed("shop", "store");
+    const tree = render();
+    expect(navigation(tree)).toEqual([...storeTabs, "売上"]);
+    expect(provider(tree).props.environment).toBe((production ? "accounting" : "accounting-dev") + "-shop-v2");
+    expect(find(tree, (item) => item.type === StoreWork).props).toMatchObject({ shop: true, data: hooks.values[hook.data] });
+    for (const [label, component] of [["送迎", TransportWork], ["美容室手当", BeautyAllowanceWork]] as const) {
+      await button(render(), label).props.onClick();
+      const work = find(render(), (item) => item.type === component);
+      expect(work.props.shop).toBe(true);
+      expect(work.props.data).toBe(hooks.values[hook.shopWork]);
+      expect(work.props.data).not.toBe(hooks.values[hook.data]);
+    }
+    await button(render(), "売上").props.onClick();
+    const ranking = render();
+    expect(provider(ranking).props.view).toBe("shopRanking");
+    expect(find(ranking, (item) => item.type === ShopRanking).props).toEqual({ busy: false });
+    expect(elements(ranking).some((item) => item.type === StoreWork || item.type === CommonForms || item.type === AccountingForms)).toBe(false);
+  });
+
+  it("店舗はホーム・共通・経理の直接表示と旧画面の復元ができない", () => {
+    for (const view of ["home", "casts", "introducers", "liquor", "staff", "drivers", "cash", "approval", "castInputs",
+      "castSales", "castRewards", "introducersPay", "staffPayroll", "driverPayroll", "expenses", "balance"]) {
+      seed("shop", view);
+      const tree = render();
+      expect(() => provider(tree).props.onRestoreView(view)).toThrow("権限");
+      expect(elements(tree).some((item) => item.props.children === "このフォームへアクセスする権限がありません。")).toBe(true);
+      expect(elements(tree).some((item) => item.type === CommonForms || item.type === AccountingForms || item.props.onNavigate)).toBe(false);
+    }
+  });
+
+  it.each(["op", "accounting"] as const)("%s は従来どおりの全メニューと権限を維持する", async (role) => {
+    seed(role);
+    const tree = render();
+    expect(navigation(tree)).toEqual(["ホーム", ...(role === "op" ? storeTabs : []), ...accountingTabs, ...commonTabs]);
+    expect(() => provider(tree).props.onRestoreView("shopRanking")).toThrow("権限");
+    await button(tree, "キャスト").props.onClick();
+    expect(find(render(), (item) => item.type === CommonForms).props.section).toBe("casts");
+    await button(render(), "受信・承認").props.onClick();
+    expect(accounting(render()).props.section).toBe("approval");
+    if (role === "op") {
+      for (const [label, component] of [["営業日データ作成", StoreWork], ["送迎", TransportWork], ["美容室手当", BeautyAllowanceWork]] as const) {
+        await button(render(), label).props.onClick();
+        const work = find(render(), (item) => item.type === component);
+        expect(work.props.shop).toBe(false);
+        expect(work.props.data).toBe(hooks.values[hook.data]);
+      }
+    }
+    expect(shopRequest).not.toHaveBeenCalled();
+    seed(role, "shopRanking");
+    expect(elements(render()).some((item) => item.type === ShopRanking)).toBe(false);
+  });
+});
 
 describe.each([true, false])("キャストデータ入力の権限・環境分離（本番=%s）", (production) => {
   beforeEach(() => { hooks.production = production; });
@@ -177,10 +251,10 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
   };
   const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
   const authUser = auth as unknown as { currentUser: { uid: string } | null };
-  const workState = () => hooks.values[14] as { current: { month?: string; required: boolean } };
+  const workState = () => hooks.values[hook.workRefresh] as { current: { month?: string; required: boolean } };
   function seedWork(role: Role = "op") {
     seed(role, "beautyAllowance");
-    hooks.values[3] = fullData();
+    hooks.values[hook.data] = fullData();
     // 既存harnessはeffectを実行しないため、認証済み状態の各refも明示する。
     hooks.values.push({ current: role }, { current: 1 }, { current: 0 }, { current: false }, { current: false },
       { current: { required: false } });
@@ -196,6 +270,75 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
   });
   afterEach(() => { authUser.currentUser = { uid: "accounting-user" }; });
 
+  it("店舗への変更時、旧ホーム・共通フォームの代わりに専用データで営業日画面を開く", async () => {
+    const store = fullData({ cashFloat: 100000 });
+    const work = fullData();
+    vi.mocked(userRole).mockResolvedValue("shop");
+    vi.mocked(shopRequest).mockResolvedValue({ month: currentMonth(), store, work });
+    for (const view of ["home", "casts", "approval"]) {
+      seed("op", view);
+      button(render(), "最新データを読込").props.onClick();
+      await settle();
+      expect(shopRequest).toHaveBeenLastCalledWith("workspace", { month: currentMonth() });
+      expect(provider(render()).props.view).toBe("store");
+      const form = find(render(), (item) => item.type === StoreWork);
+      expect(form.props.shop).toBe(true);
+      expect(form.props.data).toBe(store);
+      await button(render(), "美容室手当").props.onClick();
+      expect(allowance(render()).props.data).toBe(work);
+    }
+    expect(loadWorkspaceData).not.toHaveBeenCalled();
+    expect(loadWorkAllowanceMonth).not.toHaveBeenCalled();
+  });
+
+  it("店舗では保存後・他月選択とも専用APIで取得し、通常の全体読込・部分読込を行わない", async () => {
+    seedWork("shop");
+    vi.mocked(userRole).mockResolvedValue("shop");
+    const october = fullData(), november = fullData();
+    vi.mocked(shopRequest).mockResolvedValueOnce({ month, store: fullData(), work: october })
+      .mockResolvedValueOnce({ month: "2026-11", store: fullData(), work: november });
+    expect(await save()).toBe(true);
+    expect(shopRequest).toHaveBeenCalledWith("workspace", { month });
+    expect(allowance(render()).props.data).toBe(october);
+    allowance(render()).props.onScopeChange(month);
+    expect(shopRequest).toHaveBeenCalledTimes(1);
+    allowance(render()).props.onScopeChange("2026-11");
+    await settle();
+    expect(shopRequest).toHaveBeenLastCalledWith("workspace", { month: "2026-11" });
+    expect(allowance(render()).props.data).toBe(november);
+    expect(loadWorkspaceData).not.toHaveBeenCalled();
+    expect(loadWorkAllowanceMonth).not.toHaveBeenCalled();
+  });
+
+  it.each(["store", "work", "month"])("店舗APIで%sが欠けたとき通常読込へ切り替えず、再保存を止める", async (key) => {
+    seedWork("shop");
+    vi.mocked(userRole).mockResolvedValue("shop");
+    vi.mocked(shopRequest).mockResolvedValue({ month, store: fullData(), work: fullData(), [key]: undefined });
+    expect(await save()).toBe(false);
+    expect(loadWorkspaceData).not.toHaveBeenCalled();
+    expect(loadWorkAllowanceMonth).not.toHaveBeenCalled();
+    expect(allowance(render()).props.busy).toBe(true);
+    expect(workState().current.required).toBe(true);
+  });
+
+  it("古い権限確認が遅れて返っても新しい利用者の画面・データをリセットしない", async () => {
+    const pending = deferred<Role>();
+    vi.mocked(userRole).mockReturnValueOnce(pending.promise);
+    button(render(), "最新データを読込").props.onClick();
+    await settle();
+    authUser.currentUser = { uid: "new-user" };
+    (hooks.values[hook.authEpoch] as { current: number }).current++;
+    const nextData = fullData();
+    hooks.values[0] = { uid: "new-user" };
+    hooks.values[hook.data] = nextData;
+    pending.resolve("shop");
+    await settle();
+    expect(hooks.values[1]).toBe("op");
+    expect(hooks.values[hook.data]).toBe(nextData);
+    expect(shopRequest).not.toHaveBeenCalled();
+    expect(loadWorkspaceData).not.toHaveBeenCalled();
+  });
+
   it("書込成功後は対象月だけを読み直し、成功前には反映しない", async () => {
     const written = deferred<void>();
     const pending = save(vi.fn(() => written.promise));
@@ -205,7 +348,7 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
     expect(await pending).toBe(true);
     expect(loadWorkAllowanceMonth).toHaveBeenCalledWith(month, "op");
     expect(loadWorkspaceData).not.toHaveBeenCalled();
-    expect((hooks.values[3] as AccountingWorkspaceData).beautyMonths?.[month].revision).toBe(1);
+    expect((hooks.values[hook.data] as AccountingWorkspaceData).beautyMonths?.[month].revision).toBe(1);
     expect(workState().current).toEqual({ month, required: false });
   });
 
@@ -219,12 +362,12 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
     const navigation = button(render(), "キャスト報酬").props.onClick() as Promise<void>;
     await settle();
     expect(provider(render()).props.view).toBe("beautyAllowance");
-    expect((hooks.values[3] as AccountingWorkspaceData).monthSnapshots).toEqual([]);
+    expect((hooks.values[hook.data] as AccountingWorkspaceData).monthSnapshots).toEqual([]);
     const complete = fullData();
     next.resolve(complete);
     await navigation;
     expect(provider(render()).props.view).toBe("castRewards");
-    expect(hooks.values[3]).toBe(complete);
+    expect(hooks.values[hook.data]).toBe(complete);
     expect(workState().current).toEqual({ month: undefined, required: false });
   });
 
@@ -281,7 +424,7 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
     const action = vi.fn(async () => undefined);
     expect(await save(action)).toBe(false);
     expect(action).toHaveBeenCalledTimes(1);
-    expect(hooks.values[6]).toMatchObject({ kind: "error", text: expect.stringContaining("保存は完了しました") });
+    expect(hooks.values[hook.notice]).toMatchObject({ kind: "error", text: expect.stringContaining("保存は完了しました") });
     expect(workState().current.required).toBe(true);
     expect(await save(action)).toBe(false);
     expect(action).toHaveBeenCalledTimes(1);
@@ -307,17 +450,17 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
     const written = deferred<void>();
     const pending = save(vi.fn(() => written.promise));
     authUser.currentUser = { uid: "next-user" };
-    (hooks.values[10] as { current: number }).current++;
+    (hooks.values[hook.authEpoch] as { current: number }).current++;
     const nextData = fullData({ cashFloat: 300000 });
     hooks.values[0] = { uid: "next-user" };
-    hooks.values[3] = nextData;
-    hooks.values[6] = { kind: "success", text: "新しいログイン" };
+    hooks.values[hook.data] = nextData;
+    hooks.values[hook.notice] = { kind: "success", text: "新しいログイン" };
     written.resolve(undefined);
     expect(await pending).toBe(false);
     expect(loadWorkAllowanceMonth).not.toHaveBeenCalled();
     expect(loadWorkspaceData).not.toHaveBeenCalled();
-    expect(hooks.values[3]).toBe(nextData);
-    expect(hooks.values[6]).toEqual({ kind: "success", text: "新しいログイン" });
+    expect(hooks.values[hook.data]).toBe(nextData);
+    expect(hooks.values[hook.notice]).toEqual({ kind: "success", text: "新しいログイン" });
   });
 
   it("部分読込待機中のユーザー交代でも旧データを破棄する", async () => {
@@ -326,12 +469,12 @@ describe("送迎・美容室保存後の部分再読込の安全境界", () => {
     const pending = save();
     await settle();
     authUser.currentUser = { uid: "next-user" };
-    (hooks.values[10] as { current: number }).current++;
+    (hooks.values[hook.authEpoch] as { current: number }).current++;
     const nextData = fullData({ cashFloat: 300000 });
-    hooks.values[0] = { uid: "next-user" }; hooks.values[3] = nextData;
+    hooks.values[0] = { uid: "next-user" }; hooks.values[hook.data] = nextData;
     next.resolve(partialData());
     expect(await pending).toBe(false);
-    expect(hooks.values[3]).toBe(nextData);
+    expect(hooks.values[hook.data]).toBe(nextData);
     expect(workState().current.required).toBe(false);
   });
 
