@@ -5,11 +5,12 @@ import type { User } from "firebase/auth";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import { TRANSPORT_AMOUNTS, isCastTransportAmount, normalizeTransportMonth, normalizeTransportSettings, transportAttendance, transportCastDays, transportUnresolvedLegacyInputs, type TransportSettings } from "@/domain/transport";
 import { saveCastTransportDay, saveDriverTransportDay, saveTransportSettings } from "@/lib/firebase/repository";
+import { shopRequest } from "@/lib/shop-client";
 import { secureRandomUUID } from "@/lib/crypto-compat";
 import { Card, Field, StatusPill, currentMonth, yen } from "./ui";
 import { useRecoverableState, useUpdateDraftBusy } from "./update-drafts";
 
-type Props = { data: AccountingWorkspaceData; user: User; busy: boolean; run: (action: () => Promise<unknown>, message: string, workMonth?: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void; onScopeChange?: (month: string) => void };
+type Props = { data: AccountingWorkspaceData; user: User; shop?: boolean; busy: boolean; run: (action: () => Promise<unknown>, message: string, workMonth?: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void; onScopeChange?: (month: string) => void };
 type PersonKind = "cast" | "driver";
 type SettingsPanel = { type: "register" | "castInfo" | "remoteSettings"; id: string; amounts: number[]; original: number[]; revision: number; context: string; customAmount?: string; customChoices?: number[] };
 type CalendarPanel = { type: "calendar"; kind: PersonKind; id: string; date: string; amount: number | null; originalAmount: number | null; entries: Record<string, number>; originalEntries: Record<string, number>; hadRecord: boolean; revision: number; context: string };
@@ -102,7 +103,7 @@ export function TransportModal({ title, children, busy, onClose }: { title: stri
 }
 
 
-export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeChange }: Props) {
+export function TransportWork({ data, user, shop, busy, run, onDirtyChange, onScopeChange }: Props) {
   const [month, setMonth] = useRecoverableState("store.transport.month", currentMonth());
   useEffect(() => { onScopeChange?.(month); }, [month, onScopeChange]);
   const [panel, setPanel] = useRecoverableState<Panel | null>("store.transport.panel", null);
@@ -188,13 +189,22 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
       else { setError(detail || "保存結果を確認できませんでした。再保存せず最新の記録を確認してください。入力は保持しています。"); setConfirmation(null); }
     } finally { savingRef.current = false; setSaving(false); }
   };
+  const writeSettings = (next: TransportSettings) => shop
+    ? shopRequest("transportSettings", { settings: next, month })
+    : saveTransportSettings(next, month, user);
+  const writeCastDay = ({ id, date, revision }: CalendarPanel, amount: number) => shop
+    ? shopRequest("castTransport", { month, id, date, amount, revision })
+    : saveCastTransportDay(month, id, date, amount, revision, user);
+  const writeDriverDay = ({ id, date, revision }: CalendarPanel, entries: Record<string, number>) => shop
+    ? shopRequest("driverTransport", { month, id, date, entries, revision })
+    : saveDriverTransportDay(month, id, date, entries, revision, user);
   const saveSettings = () => {
     if (!panel || panel.type === "calendar" || panel.type === "castMenu" || !panel.amounts.length || settingsDisabled) return;
     if (panel.type !== "remoteSettings" && panel.customAmount) { setError("自由入力の金額は「金額を追加」を押してから保存してください。不要な場合は入力欄を空にしてください。"); return; }
     const next: TransportSettings = { ...settings, revision: panel.revision, castRegistrations: { ...settings.castRegistrations } };
     if (panel.type === "remoteSettings") next.remoteAmounts = [...panel.amounts];
     else { if (!activeCasts.some((cast) => cast.id === panel.id)) return; next.castRegistrations[panel.id] = { amounts: [...panel.amounts] }; }
-    void perform(() => saveTransportSettings(next, month, user), panel.type === "remoteSettings" ? "遠方手当の金額を保存しました。" : "キャスト送迎の登録を保存しました。", panel.type === "remoteSettings" ? null : { type: "castMenu", id: panel.id });
+    void perform(() => writeSettings(next), panel.type === "remoteSettings" ? "遠方手当の金額を保存しました。" : "キャスト送迎の登録を保存しました。", panel.type === "remoteSettings" ? null : { type: "castMenu", id: panel.id });
   };
   const deleteRegistration = () => {
     if (panel?.type !== "castInfo" || disabled || stale) return;
@@ -206,14 +216,14 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
     if (!remove && (!selectedAttended || (panel.kind === "cast" && (panel.amount === null || !(candidateAmounts.includes(panel.amount) || (needsAttendanceRefresh && panel.amount === panel.originalAmount)))))) return;
     const next: CalendarPanel = { ...panel, date: "", amount: null, originalAmount: null, entries: {}, originalEntries: {}, hadRecord: false };
     void perform(() => panel.kind === "cast"
-      ? saveCastTransportDay(month, panel.id, panel.date, remove ? 0 : panel.amount!, panel.revision, user)
-      : saveDriverTransportDay(month, panel.id, panel.date, remove ? {} : panel.entries, panel.revision, user),
+      ? writeCastDay(panel, remove ? 0 : panel.amount!)
+      : writeDriverDay(panel, remove ? {} : panel.entries),
     personName + "の" + (panel.kind === "cast" ? "送迎" : "遠方手当") + "記録を" + (remove ? "削除" : "保存") + "しました。", next);
   };
   const refreshDepartedAttendance = () => {
     if (panel?.type !== "calendar" || panel.kind !== "cast" || !panel.date || !canRefreshDepartedAttendance || disabled || stale || !savedDay || !("amount" in savedDay)) return;
     const next: CalendarPanel = { ...panel, date: "", amount: null, originalAmount: null, entries: {}, originalEntries: {}, hadRecord: false };
-    void perform(() => saveCastTransportDay(month, panel.id, panel.date, savedDay.amount, panel.revision, user), personName + "の送迎金額を保持して出勤情報を更新しました。", next);
+    void perform(() => writeCastDay(panel, savedDay.amount), personName + "の送迎金額を保持して出勤情報を更新しました。", next);
   };
   const confirmAction = () => {
     if (!confirmation || waiting) return;
@@ -223,7 +233,7 @@ export function TransportWork({ data, user, busy, run, onDirtyChange, onScopeCha
     if (disabled || stale || panel?.type !== "castInfo") return;
     if (transportCastDays(data, month, confirmation.id).some((day) => day.hasRecord) || transportUnresolvedLegacyInputs(data, month, confirmation.id).length > 0) { setConfirmation({ type: "blocked" }); return; }
     const registrations = { ...settings.castRegistrations }; delete registrations[confirmation.id];
-    void perform(() => saveTransportSettings({ ...settings, revision: panel.revision, castRegistrations: registrations }, month, user), "キャスト送迎の登録を削除しました。", null);
+    void perform(() => writeSettings({ ...settings, revision: panel.revision, castRegistrations: registrations }), "キャスト送迎の登録を削除しました。", null);
   };
   const toggleAmount = (amount: number) => {
     if (!panel || panel.type === "calendar" || panel.type === "castMenu" || settingsDisabled) return;

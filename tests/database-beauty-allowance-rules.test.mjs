@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 const rules = JSON.parse(await readFile(new URL("../database.rules.json", import.meta.url), "utf8")).rules;
 const beauty = rules.$workspace.beautyMonths, month = "2026-09", businessDate = "2026-09-02", now = 1800000000000;
+const serverRole = "shopServerDev";
 const monthPath = "accounting-dev/beautyMonths/" + month, dayPath = monthPath + "/casts/cast_1/" + businessDate;
 const dayRules = beauty.$month.casts.$personId.$date;
 class Snapshot {
@@ -25,7 +26,7 @@ function evaluate(rule, old, next, path, context = {}) {
       context.auth === null ? null : { uid: "user" }, now, ...Object.values(variables)));
 }
 function fixture() {
-  const old = { users: { user: { role: "shop" } }, "accounting-dev": {
+  const old = { users: { user: { role: serverRole } }, "accounting-dev": {
     casts: { cast_1: { status: "active" } },
     history: { daily_20260902: { businessDate, status: "submitted", casts: [{ masterId: "cast_1", posCastId: "pos_1", kind: "regular", beautyAllowance: 500 }] } },
   } };
@@ -48,11 +49,11 @@ function existing() {
   f.next["accounting-dev"].beautyMonths[month].updatedAt = "2026-09-03T01:00:00.000Z";
   return f;
 }
-test("美容室手当はdevの店舗・OPだけ書込可、読込はdevの3権限だけ", () => {
-  for (const role of ["shop", "op", "accounting", "unknown"]) {
+test("美容室手当はdevの店舗サーバー・OPだけ書込可、読込はdevの3権限だけ", () => {
+  for (const role of ["shop", "shopServerDev", "shopServerMain", "op", "accounting", "unknown"]) {
     const f = fixture(); f.old.users.user.role = role;
-    assert.equal(allowed(f), ["shop", "op"].includes(role));
-    assert.equal(evaluate(beauty[".read"], f.old, f.next, "accounting-dev/beautyMonths"), role !== "unknown");
+    assert.equal(allowed(f), [serverRole, "op"].includes(role));
+    assert.equal(evaluate(beauty[".read"], f.old, f.next, "accounting-dev/beautyMonths"), [serverRole, "op", "accounting"].includes(role));
   }
   for (const $workspace of ["accounting", "other"]) {
     const f = fixture();

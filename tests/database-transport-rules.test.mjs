@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import nodeTest from "node:test";
 import ts from "typescript";
+import { shopServiceRole, withoutShopServerRules } from "./shop-server-rules-baseline-helper.mjs";
 const rules = JSON.parse(await readFile(new URL("../database.rules.json", import.meta.url), "utf8")).rules;
 const transport = rules.$workspace.transportMonths;
 const settings = rules.$workspace.config.transportSettings;
@@ -19,6 +20,7 @@ class Snapshot {
   hasChildren(keys = []) { const value = this.raw(); return value && typeof value === "object" && Object.keys(value).length > 0 && keys.every((key) => this.child(key).exists()); }
 }
 for (const workspaceUnderTest of ["accounting-dev", "accounting"]) {
+const serverRole = shopServiceRole(workspaceUnderTest);
 const test = (name, run) => nodeTest(workspaceUnderTest + ": " + name, run);
 const identity = { $workspace: workspaceUnderTest, $month: month, $personId: "cast_1", $castId: "cast_1", $date: businessDate, $field: "", $entryId: "first", $legacyIndex: "0", $amountIndex: "0" };
 function evaluate(rule, old, next, path, context = {}) {
@@ -29,7 +31,7 @@ function evaluate(rule, old, next, path, context = {}) {
     context.auth === null ? null : { uid: "user" }, now, context.query || {}, ...Object.values(variables)));
 }
 function fixture(kind = "casts") {
-  const old = { users: { user: { role: "shop" } }, [workspaceUnderTest]: {
+  const old = { users: { user: { role: serverRole } }, [workspaceUnderTest]: {
     config: { transportSettings: { revision: 1, castRegistrations: { cast_1: { amounts: [500, 1000] } }, remoteAmounts: [500, 1000] } },
     casts: { cast_1: { name: "テスト", status: "active" } }, drivers: { driver_1: { name: "運転手" } },
     history: { daily_20260902: { status: "submitted", businessDate, casts: [{ masterId: "cast_1", kind: "regular" }], drivers: [{ driverId: "driver_1" }] } },
@@ -53,8 +55,8 @@ function allowed(f) {
   }
   return true;
 }
-test("送迎書込は店舗・OPだけに許可し、経理と対象外workspaceへの書込を拒否する", () => {
-  for (const role of ["shop", "op"]) { const f = fixture(); f.old.users.user.role = role; assert.equal(allowed(f), true); }
+test("送迎書込は店舗サーバー・OPだけに許可し、店舗・経理と対象外workspaceへの書込を拒否する", () => {
+  for (const role of ["shop", "shopServerDev", "shopServerMain", "op"]) { const f = fixture(); f.old.users.user.role = role; assert.equal(allowed(f), [serverRole, "op"].includes(role)); }
   const f = fixture(); f.old.users.user.role = "accounting"; assert.equal(allowed(f), false);
   const node = transport.$month.casts.$personId.$date;
   assert.equal(evaluate(node[".write"], fixture().old, fixture().next, workspaceUnderTest + "/transportMonths/" + month + "/casts/cast_1/" + businessDate, { $workspace: "other" }), false);
@@ -103,7 +105,8 @@ test("登録済み自由金額の日別保存を許可し、未登録金額・�
 });
 
 test("自由金額対応で権限・出勤照合・確定保護・遠方手当条件を変更しない", () => {
-  const selected = structuredClone({ settings, months: transport });
+  const previous = withoutShopServerRules(rules).$workspace;
+  const selected = { settings: previous.config.transportSettings, months: previous.transportMonths };
   const registration = selected.settings.castRegistrations.$castId.amounts.$amountIndex;
   const daily = selected.months.$month.casts.$personId.$date;
   const customRegistration = "(newData.val() > 0 && newData.val() <= 9007199254740991 && newData.val() % 500 === 0)";
@@ -140,15 +143,18 @@ test("遠方手当は同日に複数回保持し、本人出勤以外や不正�
   f.day.entries.second = 501; assert.equal(allowed(f), false);
   f.day.entries.second = 1000; f.old[workspaceUnderTest].history.daily_20260902.drivers[0].driverId = "other"; assert.equal(allowed(f), false);
 });
-test("店舗は旧送迎クエリと旧遠方手当だけ読み取れ、経理入力全体を読めない", () => {
+test("店舗は旧送迎クエリも旧遠方手当も直接読み取れず、経理入力全体も読めない", () => {
   const f = fixture(), monthly = rules.$workspace.accountingAdjustments.$month;
+  f.old.users.user.role = "shop";
   assert.equal(evaluate(rules.$workspace.accountingAdjustments[".read"], f.old, f.next, workspaceUnderTest + "/accountingAdjustments"), false);
   const path = workspaceUnderTest + "/accountingAdjustments/" + month + "/castInputs";
-  assert.equal(evaluate(monthly.castInputs[".read"], f.old, f.next, path, { query: { orderByChild: "kind", equalTo: "transport" } }), true);
+  assert.equal(evaluate(monthly.castInputs[".read"], f.old, f.next, path, { query: { orderByChild: "kind", equalTo: "transport" } }), false);
   assert.equal(evaluate(monthly.castInputs[".read"], f.old, f.next, path), false);
   assert.equal(evaluate(monthly.castInputs[".read"], f.old, f.next, path, { query: { orderByChild: "kind", equalTo: "sales" } }), false);
   assert.deepEqual(monthly.castInputs[".indexOn"], ["kind"]);
-  assert.equal(evaluate(monthly.driverRemoteAllowance[".read"], f.old, f.next, workspaceUnderTest + "/accountingAdjustments/" + month + "/driverRemoteAllowance"), true);
+  assert.equal(evaluate(monthly.driverRemoteAllowance[".read"], f.old, f.next, workspaceUnderTest + "/accountingAdjustments/" + month + "/driverRemoteAllowance"), false);
+  f.old.users.user.role = serverRole;
+  assert.equal(evaluate(rules.$workspace.accountingAdjustments[".read"], f.old, f.next, workspaceUnderTest + "/accountingAdjustments"), true);
 });
 test("ルールに非対応メソッドや重複したワイルドカードを作らない", () => {
   function inspect(node, ancestors = []) {
@@ -168,11 +174,11 @@ test("ルールに非対応メソッドや重複したワイルドカードを�
 
 test("送迎データは認証済みの3権限だけ参照でき、対象外workspaceを拒否する", () => {
   const f = fixture();
-  for (const role of ["shop", "accounting", "op", "unknown"]) {
+  for (const role of ["shop", "shopServerDev", "shopServerMain", "accounting", "op", "unknown"]) {
     f.old.users.user.role = role;
     for (const [node, path] of [[settings, "config/transportSettings"], [transport, "transportMonths"]]) {
       assert.equal(evaluate(node[".read"], f.old, f.next, "other/" + path, { $workspace: "other" }), false);
-      assert.equal(evaluate(node[".read"], f.old, f.next, workspaceUnderTest + "/" + path), role !== "unknown");
+      assert.equal(evaluate(node[".read"], f.old, f.next, workspaceUnderTest + "/" + path), [serverRole, "op", "accounting"].includes(role));
       assert.equal(evaluate(node[".read"], f.old, f.next, workspaceUnderTest + "/" + path, { auth: null }), false);
     }
   }

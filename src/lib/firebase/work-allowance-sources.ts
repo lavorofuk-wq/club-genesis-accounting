@@ -1,5 +1,3 @@
-"use client";
-
 import { endAt, get, orderByChild, query, startAt } from "firebase/database";
 import { normalizeDailyClosing, type DailyClosing } from "@/domain/gms";
 import { rootRef } from "./client";

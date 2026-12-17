@@ -40,8 +40,8 @@ const lockPath = ["castDepartureLock"];
 test("退店ロックは業務権限・操作者・有効期間を検証し、使用中に上書きできない", () => {
   const after = { castDepartureLock: lock };
   const lockRules = rules.castDepartureLock;
-  for (const role of ["shop", "accounting", "op"]) {
-    assert.equal(evaluate(lockRules[".write"], {}, after, lockPath, { role }), true);
+  for (const role of ["shop", "shopServerDev", "accounting", "op"]) {
+    assert.equal(evaluate(lockRules[".write"], {}, after, lockPath, { role }), ["accounting", "op"].includes(role));
   }
   assert.equal(evaluate(lockRules[".write"], {}, after, lockPath, { role: "visitor" }), false);
   assert.equal(evaluate(lockRules[".write"], after, after, lockPath), false);
@@ -125,14 +125,14 @@ for (const collection of ["casts", "staff"]) {
   const tree = (record, extra) => ({ [collection]: { person: record }, ...extra });
   const date = "2026-11-05";
   const next = { ...master, trialMonthKey: month, trialDailyRates: { [date]: 2000 }, updatedAt: "after", previousUpdatedAt: "before" };
-  test(collection + " 初日を保持し、店舗・OPのみ同月の後続日へ追加できる", () => {
+  test(collection + " 初日を保持し、店舗サーバー・OPのみ同月の後続日へ追加できる", () => {
     const additions = (before, after, role, key = date) => evaluate(rule.trialDailyRates.$date[".validate"],
       before, after, [...path, "trialDailyRates", key], { key, role });
     assert.equal(evaluate(rule[".validate"], tree(master), tree(next), path), true);
     assert.equal(evaluate(rule[".validate"], tree(master), tree({ ...next, trialHourlyRate: 1700 }), path), false);
     assert.equal(evaluate(rule[".validate"], tree(master), tree({ ...next, trialMonthKey: "2026-10" }), path), false);
-    for (const role of ["shop", "op"]) assert.equal(additions(tree(master), tree(next), role), true);
-    for (const role of ["accounting", "visitor"]) assert.equal(additions(tree(master), tree(next), role), false);
+    for (const role of ["shopServerDev", "op"]) assert.equal(additions(tree(master), tree(next), role), true);
+    for (const role of ["shop", "shopServerMain", "accounting", "visitor"]) assert.equal(additions(tree(master), tree(next), role), false);
     assert.equal(additions(tree(master, { accountingMonthStates: { [month]: { status: "closed" } } }), tree(next)), false);
     for (const key of ["2026-11-01", "2026-11-02", "2026-11-31", "2026-12-02"]) {
       assert.equal(additions(tree(master), tree({ ...next, trialDailyRates: { [key]: 2000 } }), "op", key), false);
@@ -150,9 +150,10 @@ for (const collection of ["casts", "staff"]) {
     const pending = { cashManagementLock: lock };
     const lockRule = rules.cashManagementLock;
     assert.equal(evaluate(lockRule[".validate"], {}, pending, ["cashManagementLock"]), true);
-    for (const role of ["shop", "accounting", "op"]) {
-      assert.equal(evaluate(lockRule[".write"], {}, pending, ["cashManagementLock"], { role }), true);
-      assert.equal(evaluate(lockRule[".write"], pending, {}, ["cashManagementLock"], { role }), true);
+    for (const role of ["shop", "shopServerDev", "accounting", "op"]) {
+      const allowed = ["accounting", "op"].includes(role);
+      assert.equal(evaluate(lockRule[".write"], {}, pending, ["cashManagementLock"], { role }), allowed);
+      assert.equal(evaluate(lockRule[".write"], pending, {}, ["cashManagementLock"], { role }), allowed);
     }
     assert.equal(evaluate(lockRule[".write"], pending, pending, ["cashManagementLock"]), false);
     const removed = { ...next, previousUpdatedAt: "after", updatedAt: "removed", trialDailyRates: undefined };
@@ -234,9 +235,10 @@ const cashLockPath = ["cashManagementLock"];
 test("入店取消は採用月付きの排他ロックを使用し、送信・承認中は取得できない", () => {
   const cashRules = rules.cashManagementLock;
   const pending = { cashManagementLock: cancellationLock };
-  for (const role of ["shop", "accounting", "op"]) {
-    assert.equal(evaluate(cashRules[".write"], {}, pending, cashLockPath, { role }), true);
-    assert.equal(evaluate(cashRules[".write"], pending, {}, cashLockPath, { role }), true);
+  for (const role of ["shop", "shopServerDev", "accounting", "op"]) {
+    const allowed = ["accounting", "op"].includes(role);
+    assert.equal(evaluate(cashRules[".write"], {}, pending, cashLockPath, { role }), allowed);
+    assert.equal(evaluate(cashRules[".write"], pending, {}, cashLockPath, { role }), allowed);
   }
   assert.equal(evaluate(cashRules[".write"], {}, pending, cashLockPath, { role: "visitor" }), false);
   assert.equal(evaluate(cashRules[".write"], pending, {}, cashLockPath, { uid: "other" }), false);

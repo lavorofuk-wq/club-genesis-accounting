@@ -47,9 +47,9 @@ test('社員とアルバイトの区分変更を拒否し、改名・退職・�
   assert.equal(check(master['.validate'], before, changed), false);
   assert.equal(check(master['.validate'], changed, before), false);
   for (const workspace of ['accounting-dev', 'accounting']) {
-    for (const role of ['shop', 'accounting', 'op', 'unknown']) {
+    for (const role of ['shop', 'shopServerDev', 'shopServerMain', 'accounting', 'op', 'unknown']) {
       const root = { users: { user: { role } } };
-      assert.equal(check(master['.write'], null, before, [], { root, workspace }), role !== 'unknown');
+      assert.equal(check(master['.write'], null, before, [], { root, workspace }), ['accounting', 'op'].includes(role));
       root[workspace] = { accountingFinalizeLock: { expiresAt: 20000 } };
       assert.equal(check(master['.write'], null, before, [], { root, workspace }), false);
     }

@@ -18,14 +18,17 @@ vi.mock("./update-drafts", () => ({
     return [hooks.drafts.get(key), (value: T | ((old: T) => T)) => hooks.drafts.set(key, typeof value === "function" ? (value as (old: T) => T)(hooks.drafts.get(key) as T) : value)]; },
   useUpdateDraftBusy: vi.fn(),
 }));
-vi.mock("@/lib/firebase/repository", () => ({ saveCastTransportDay: vi.fn(), saveDriverTransportDay: vi.fn(), saveTransportSettings: vi.fn() }));
+vi.mock("@/lib/firebase/repository", () => ({ saveCastTransportDay: vi.fn(), saveDriverTransportDay: vi.fn(), saveTransportSettings: vi.fn(), saveBeautyAllowanceDay: vi.fn() }));
+vi.mock("@/lib/shop-client", () => ({ shopRequest: vi.fn() }));
 vi.mock("@/lib/crypto-compat", () => ({ secureRandomUUID: () => "new_" + (++hooks.serial) }));
 vi.mock("@/domain/transport", async (original) => {
   const actual = await original<typeof import("@/domain/transport")>();
   return { ...actual, transportAttendance: (_data: unknown, _month: string, id: string) => (hooks.attendance[id] || []).map((businessDate) => ({ businessDate, closingId: "closing", index: 0 })),
     transportCastDays: (_data: unknown, _month: string, id: string) => hooks.days[id] || [], transportUnresolvedLegacyInputs: (_data: unknown, _month: string, id: string) => hooks.unresolved[id] || [] };
 });
-import { saveCastTransportDay, saveDriverTransportDay, saveTransportSettings } from "@/lib/firebase/repository";
+import { saveCastTransportDay, saveDriverTransportDay, saveTransportSettings, saveBeautyAllowanceDay } from "@/lib/firebase/repository";
+import { shopRequest } from "@/lib/shop-client";
+import { BeautyAllowanceWork, BeautyCalendar } from "./beauty-allowance-work";
 import { TransportWork, TransportCalendar, TransportAmountChoices, TransportModal, transportCalendarCells, shiftTransportMonth, transportSourceKey, transportPanelDirty } from "./transport-work";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 
@@ -68,6 +71,61 @@ beforeEach(() => {
   vi.clearAllMocks(); hooks.values = []; hooks.cursor = 0; hooks.serial = 0; hooks.drafts.clear(); hooks.drafts.set("store.transport.month", month);
   hooks.days = {}; hooks.unresolved = {}; hooks.attendance = { cast: [date], legacy: [date], driver: [date] };
   vi.mocked(saveCastTransportDay).mockReset(); vi.mocked(saveDriverTransportDay).mockReset(); vi.mocked(saveTransportSettings).mockReset();
+});
+
+describe("店舗の送迎・美容室の保存経路", () => {
+  function shop(data: AccountingWorkspaceData) {
+    hooks.cursor = 0;
+    return TransportWork({ data, user, busy: false, run, shop: true });
+  }
+  it.each([true, false])("店舗の美容室手当は店舗用APIだけに可否%sを送る", async (eligible) => {
+    const data = fixture();
+    data.closings = [{ id: "closing", businessDate: date, status: "approved",
+      casts: [{ masterId: "cast", kind: "regular", posCastId: "pos", beautyAllowance: 0 }] }] as AccountingWorkspaceData["closings"];
+    data.beautyMonths = { [month]: { revision: 7, casts: {} } };
+    hooks.drafts.set("store.beauty.month", month);
+    const beauty = () => {
+      hooks.cursor = 0;
+      return BeautyAllowanceWork({ data, user, busy: false, run, shop: true });
+    };
+    find(beauty(), (row) => row.type === "button" && row.props.className === "transport-person" && text(row.props.children).startsWith("あい")).props.onClick();
+    component(beauty(), BeautyCalendar).props.onSelect(date);
+    button(beauty(), eligible ? "可（500円）" : "否（0円）").props.onClick();
+    button(beauty(), "記録を保存").props.onClick();
+    await vi.waitFor(() => expect(shopRequest).toHaveBeenCalledExactlyOnceWith("beauty", { month, id: "cast", date, eligible, revision: 7 }));
+    expect(saveBeautyAllowanceDay).not.toHaveBeenCalled();
+  });
+  it.each(["cast", "driver"] as const)("店舗の%s保存では日付・金額・元の版だけを渡す", async (kind) => {
+    const data = fixture();
+    openCalendar(data, kind);
+    chooseAmount(data, 500);
+    button(shop(data), "記録を保存").props.onClick();
+    await vi.waitFor(() => expect(shopRequest).toHaveBeenCalledExactlyOnceWith(kind === "cast" ? "castTransport" : "driverTransport", {
+      month, id: kind, date, revision: 8, ...(kind === "cast" ? { amount: 500 } : { entries: { new_1: 500 } }),
+    }));
+    expect(saveCastTransportDay).not.toHaveBeenCalled();
+    expect(saveDriverTransportDay).not.toHaveBeenCalled();
+  });
+  it("店舗の送迎登録を設定APIへ送り、他の登録・元の版も保持する", async () => {
+    const data = fixture();
+    button(shop(data), "キャスト送迎登録").props.onClick();
+    button(shop(data), "旧記録あり").props.onClick();
+    chooseAmount(data, 500);
+    button(shop(data), "設定を保存").props.onClick();
+    await vi.waitFor(() => expect(shopRequest).toHaveBeenCalledExactlyOnceWith("transportSettings", { month, settings: {
+      revision: 4, castRegistrations: { cast: { amounts: [500, 1000] }, legacy: { amounts: [500] } }, remoteAmounts: [500, 1500],
+    } }));
+    expect(saveTransportSettings).not.toHaveBeenCalled();
+  });
+  it("店舗で承認記録の参照に失敗してもFirebase直書きに切り替えない", async () => {
+    const data = fixture();
+    vi.mocked(shopRequest).mockRejectedValueOnce(new Error("保存できません。"));
+    openCalendar(data); chooseAmount(data, 1000);
+    button(shop(data), "記録を保存").props.onClick();
+    await vi.waitFor(() => expect(text(shop(data))).toContain("保存できません。"));
+    expect(panel()?.amount).toBe(1000);
+    expect(saveCastTransportDay).not.toHaveBeenCalled();
+  });
 });
 
 describe("送迎カレンダー", () => {

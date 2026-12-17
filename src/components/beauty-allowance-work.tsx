@@ -5,11 +5,12 @@ import type { User } from "firebase/auth";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import { beautyAttendance, beautyCastDays, normalizeBeautyMonth } from "@/domain/beauty-allowance";
 import { saveBeautyAllowanceDay } from "@/lib/firebase/repository";
+import { shopRequest } from "@/lib/shop-client";
 import { Card, Field, StatusPill, currentMonth, yen } from "./ui";
 import { TransportModal, shiftTransportMonth, transportCalendarCells } from "./transport-work";
 import { useRecoverableState, useUpdateDraftBusy } from "./update-drafts";
 
-type Props = { data: AccountingWorkspaceData; user: User; busy: boolean; run: (action: () => Promise<unknown>, message: string, workMonth?: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void; onScopeChange?: (month: string) => void };
+type Props = { data: AccountingWorkspaceData; user: User; shop?: boolean; busy: boolean; run: (action: () => Promise<unknown>, message: string, workMonth?: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void; onScopeChange?: (month: string) => void };
 type Panel = { id: string; date: string; eligible: boolean | null; originalEligible: boolean | null; hadRecord: boolean; revision: number; context: string };
 type Move = { panel: Panel | null; month?: string };
 
@@ -43,7 +44,7 @@ export function BeautyCalendar({ month, attendance, records, selected, disabled,
   </div>;
 }
 
-export function BeautyAllowanceWork({ data, user, busy, run, onDirtyChange, onScopeChange }: Props) {
+export function BeautyAllowanceWork({ data, user, shop, busy, run, onDirtyChange, onScopeChange }: Props) {
   const [month, setMonth] = useRecoverableState("store.beauty.month", currentMonth());
   useEffect(() => { onScopeChange?.(month); }, [month, onScopeChange]);
   const [panel, setPanel] = useRecoverableState<Panel | null>("store.beauty.panel", null);
@@ -115,7 +116,10 @@ export function BeautyAllowanceWork({ data, user, busy, run, onDirtyChange, onSc
     let detail = "";
     try {
       const success = await run(async () => {
-        try { await saveBeautyAllowanceDay(month, panel.id, panel.date, panel.eligible!, panel.revision, user); }
+        try {
+          if (shop) await shopRequest("beauty", { month, id: panel.id, date: panel.date, eligible: panel.eligible, revision: panel.revision });
+          else await saveBeautyAllowanceDay(month, panel.id, panel.date, panel.eligible!, panel.revision, user);
+        }
         catch (cause) { detail = cause instanceof Error ? cause.message : "保存できませんでした。"; throw cause; }
       }, personName + "の美容室手当を「" + (panel.eligible ? "可（500円）" : "否（0円）") + "」で保存しました。", month);
       if (success) { setPanel(emptyPanel(panel.id)); setConfirmation(null); }

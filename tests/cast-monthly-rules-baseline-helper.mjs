@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { withoutTrialDayRules } from "./trial-day-rules-baseline-helper.mjs";
+import { withoutShopServerRules } from "./shop-server-rules-baseline-helper.mjs";
 
 function withoutCastEntryCancellationRules(workspace) {
   const cast = workspace.casts.$id;
@@ -34,7 +35,7 @@ function withoutCastEntryCancellationRules(workspace) {
 
 // 月度キャスト追加箇所だけを外し、従来の保護式の指紋は維持する。
 export function withoutCastMonthlyRules(value) {
-  const copy = withoutTrialDayRules(value);
+  const copy = withoutTrialDayRules(withoutShopServerRules(value));
   const workspace = copy.$workspace;
   withoutCastEntryCancellationRules(workspace);
   const cast = workspace.casts.$id;

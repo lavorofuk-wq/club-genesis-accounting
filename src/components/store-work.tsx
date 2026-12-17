@@ -8,9 +8,11 @@ import type {
   PosClosingV3, PosItem, PosTransaction, ReconciledDailyCastInputs
 } from "@/domain/gms";
 import { buildDailyCasts, calculateCash, canMapAsDispatch, deriveReeditCastMapping, floorTen, floorYen, hoursBetweenQuarter, invalidTrialBeautyExpensesForRows, isCastMappingComplete, isUnapprovedClosingStatus, mergeReconciledDailyCastInputs, parsePosClosingV3, posCastReferences, posItemOccurrenceKey, rateForMonth, requiresBottleCost, restoreDailyCastBackMetadata, staffCandidatesForBusinessDate } from "@/domain/gms";
-import { castIntroducerOverrideForMonth } from "@/domain/cast-monthly";
+import { dailyCastIntroducer } from "@/domain/cast-monthly";
 import { hasTrialDay, trialRateOnDate } from "@/domain/trial-days";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
+import type { ShopDay } from "@/domain/shop-data";
+import { shopRequest } from "@/lib/shop-client";
 import { STAFF_MONTHLY_RATES_START_MONTH, staffMonthlyRateForMonth } from "@/domain/staff-rates";
 import { calculateConfirmedCashFunding, cashFundingDraftContext, cashFundingIssues, recommendedPersonalRepayment, cashDayIssues, cashChangeImpacts, sameCashReconciliation, assertCashLedgerChange } from "@/domain/cash-funding";
 import type { CashFundingContext, CashFundingInputs } from "@/domain/cash-funding";
@@ -20,9 +22,9 @@ import { deleteUnapprovedClosing, submitClosing, withdrawClosing } from "@/lib/f
 import { Card, Field, MoneyInput, Modal, StatusPill, Table, yen } from "./ui";
 import { useRecoverableState, useUpdateDraftBusy } from "./update-drafts";
 import { PrintPreview } from "./print-preview";
-import { TrialRegistration } from "./trial-registration";
+import { TrialRegistration, type TrialDraft } from "./trial-registration";
 
-type Props = { data: AccountingWorkspaceData; user: User; busy: boolean; run: (action: () => Promise<unknown>, message: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void };
+type Props = { data: AccountingWorkspaceData; user: User; busy: boolean; shop?: boolean; run: (action: () => Promise<unknown>, message: string) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void };
 type TrialResult = Parameters<Parameters<typeof TrialRegistration>[0]["onRegistered"]>[0];
 type PendingTrial = TrialResult & { kind: "cast" | "staff"; businessDate: string; submissionId: string };
 type Stage = "json" | "details" | "cash" | "preview";
@@ -43,8 +45,10 @@ const closingLabels: Record<DailyClosing["status"], string> = {
   submitted: "経理確認待ち", returned: "差戻し", approved: "承認済み", withdrawn: "取下げ"
 };
 
-function lockedMonthMessage(data: AccountingWorkspaceData, businessDate: string) {
+function lockedMonthMessage(data: AccountingWorkspaceData, businessDate: string, shop = false) {
   const state = data.monthStates.find((row) => row.month === businessDate.slice(0, 7));
+  if (shop && state?.status === "closed") return "月次確定済みです。経理またはOPに確定解除を依頼してください。";
+  if (shop && state?.status === "closing") return "月次確定処理中です。完了後に最新データを読み込んでください。";
   if (state?.status === "closed") return "月次確定済みのため、再編集・取下げ・完全削除はできません。経理またはOPが月次確定を解除してください。";
   if (state?.status === "closing") return "月次確定処理中のため、再編集・取下げ・完全削除はできません。処理完了後に最新データを読み込んでください。";
   return "";
@@ -124,6 +128,68 @@ export function reconcileTrialBeautyExpenses(
 }
 
 export function StoreWork(props: Props) {
+  return props.shop ? <ShopStoreWork {...props} /> : <FullStoreWork {...props} />;
+}
+
+type ReturnedSelection = Pick<DailyClosing, "id" | "businessDate" | "updatedAt">;
+type WorkflowProps = Props & { initial: DailyClosing | null; onFinished: (submitted?: boolean) => void; onDirtyChange: (dirty: boolean) => void };
+type ShopTrialDrafts = Record<PendingTrial["kind"], ReturnType<typeof useRecoverableState<TrialDraft | null>>>;
+
+function shopDraftKey(initial: DailyClosing | null) {
+  return `store.shop.workflow.${initial ? initial.id + ":" + initial.updatedAt : "new"}`;
+}
+
+// 最新照合の間は体入フォームを表示しないが、退避された入力は初回描画時に復元しておく。
+function ShopDailyWorkflow(props: WorkflowProps) {
+  const key = shopDraftKey(props.initial);
+  const cast = useRecoverableState<TrialDraft | null>(key + ".trial.cast", null);
+  const staff = useRecoverableState<TrialDraft | null>(key + ".trial.staff", null);
+  return <DailyWorkflow {...props} shop trialDrafts={{ cast, staff }} />;
+}
+
+// 店舗の再編集対象は参照だけを退避する。権限変更前の原本や再送済みの下書きは使わない。
+function ShopStoreWork(props: Props) {
+  const [selected, setSelected] = useRecoverableState<ReturnedSelection | null>("store.shop.editing", null);
+  const [dirty, setDirty] = useRecoverableState("store.shop.workflowDirty", false);
+  const [submitted, setSubmitted] = useState<ReturnedSelection | null>(null);
+  const returned = props.data.closings.filter((row) => row.status === "returned"
+    && !(row.id === submitted?.id && row.updatedAt === submitted.updatedAt));
+  const initial = selected ? returned.find((row) => row.id === selected.id && row.businessDate === selected.businessDate
+    && row.updatedAt === selected.updatedAt) : null;
+  const finish = (saved = false) => {
+    if (saved && selected) setSubmitted(selected);
+    setSelected(null); setDirty(false);
+  };
+  useEffect(() => {
+    props.onDirtyChange?.(dirty);
+    return () => props.onDirtyChange?.(false);
+  }, [props.onDirtyChange, dirty]);
+  return <div className="grid">
+    {initial === undefined
+      ? <div className="notice warn" role="alert">差戻しの状態が変わりました。最新の差戻し一覧を確認してください。
+        <button className="button secondary mini" disabled={props.busy} onClick={() => finish()}>営業日データ作成に戻る</button>
+      </div>
+      : <ShopDailyWorkflow key={initial ? `${initial.id}:${initial.updatedAt}` : "new"} {...props} initial={initial} onFinished={finish} onDirtyChange={setDirty} />}
+    <Card title="差戻し">
+      <Table headers={["営業日", "差戻し理由", "操作"]} empty="差戻し中のデータはありません。">
+        {returned.map((row) => {
+          const lock = lockedMonthMessage(props.data, row.businessDate, true);
+          const current = row.id === initial?.id;
+          return <tr key={row.id}>
+            <td>{row.businessDate}</td><td className="wrap-cell">{row.returnReason || "—"}</td>
+            <td><button className="button secondary mini" disabled={props.busy || current || Boolean(lock)} onClick={() => {
+              if (props.busy || current || lock) return;
+              if (dirty && !window.confirm("現在の未保存の入力を破棄し、差戻しデータを再編集しますか？")) return;
+              setSelected({ id: row.id, businessDate: row.businessDate, updatedAt: row.updatedAt });
+            }}>{current ? "再編集中" : "再編集"}</button>{lock && <small>{lock}</small>}</td>
+          </tr>;
+        })}
+      </Table>
+    </Card>
+  </div>;
+}
+
+function FullStoreWork(props: Props) {
   const [preview, setPreview] = useState<DailyClosing | null>(null);
   const [editing, setEditing] = useRecoverableState<DailyClosing | null>("store.editing", null);
   const [workflowDirty, setWorkflowDirty] = useRecoverableState("store.workflowDirty", false);
@@ -266,11 +332,45 @@ export function DailyBeautyDraftRecovery({ conflicts, disabled, onRestore }: {
   </div>;
 }
 
-function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChange }: Props & { initial: DailyClosing | null; onFinished: () => void; onDirtyChange: (dirty: boolean) => void }) {
+async function readShopDay(pos: PosClosingV3, initial: DailyClosing | null) {
+  if (initial && initial.businessDate !== pos.businessDate) throw new Error("差戻しの営業日と一致しません。最新データを確認してください。");
+  return shopRequest<ShopDay>("day", {
+    businessDate: pos.businessDate,
+    references: posCastReferences(pos).map(({ name, kind }) => ({ name, kind })),
+    items: pos.transactions.flatMap((transaction) => transaction.items
+      .filter((item) => item.category === "champagneWine" || item.category === "keepBottle")
+      .map((item) => ({ kind: item.category, name: item.label, salePrice: item.price }))),
+    closingId: initial?.id,
+    expectedUpdatedAt: initial?.updatedAt,
+  });
+}
+
+type ShopLookup = { workspace: AccountingWorkspaceData; pos: PosClosingV3 } & (
+  | { day: ShopDay; error?: never }
+  | { error: string; day?: never }
+);
+const shopDuplicate = "この営業日は登録済みです。差戻し中の場合は「差戻し」から再編集してください。それ以外の訂正は経理またはOPに依頼してください。";
+
+function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial, onFinished, onDirtyChange, trialDrafts }: WorkflowProps & { trialDrafts?: ShopTrialDrafts }) {
   // 再編集対象とその入力を同じキーで復元し、別営業日の下書きを混在させない。
-  const draftKey = `store.workflow.${initial?.id || "new"}`;
+  const draftKey = shop ? shopDraftKey(initial) : `store.workflow.${initial?.id || "new"}`;
   const [stage, setStage] = useRecoverableState<Stage>(`${draftKey}.stage`, initial?.posSnapshot ? "details" : "json");
   const [pos, setPos] = useRecoverableState<PosClosingV3 | null>(`${draftKey}.pos`, initial?.posSnapshot || null);
+  const [lookup, setLookup] = useState<ShopLookup | null>(null);
+  const current = shop && pos && lookup?.workspace === workspace && lookup.pos === pos ? lookup : null;
+  const data = current?.day?.data ?? workspace;
+  // 差戻し・下書き復元・体入保存後も、対象日と最新の権限に対応する候補だけを使う。
+  useEffect(() => {
+    if (!shop || !pos || current) return;
+    let active = true;
+    void readShopDay(pos, initial).then((day) => {
+      if (active) setLookup({ workspace, pos, day });
+    }, (reason: unknown) => {
+      if (active) setLookup({ workspace, pos, error: reason instanceof Error ? reason.message : "営業日の情報を取得できません。" });
+    });
+    return () => { active = false; };
+  }, [shop, pos, workspace, initial, current]);
+  const waitingForDay = Boolean(shop && pos && !current?.day);
   const [mapping, setMapping] = useRecoverableState<Record<string, string>>(`${draftKey}.mapping`, () => deriveReeditCastMapping(initial));
   const [allowInitialSnapshotMapping, setAllowInitialSnapshotMapping] = useRecoverableState(`${draftKey}.allowInitialSnapshotMapping`, Boolean(initial?.posSnapshot));
   const [specialCosts, setSpecialCosts] = useRecoverableState<Record<string, number>>(`${draftKey}.specialCosts`, () => initialStoredBottleCosts(initial));
@@ -298,7 +398,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const [dispatchCastPayment, setDispatchCastPayment] = useRecoverableState(`${draftKey}.dispatchCastPayment`, initial?.dispatchCastPayment || 0);
   const [dispatchFee, setDispatchFee] = useRecoverableState(`${draftKey}.dispatchFee`, initial?.dispatchFee || 0);
   const [liquorDeliveryAmount, setLiquorDeliveryAmount] = useRecoverableState(`${draftKey}.liquorDeliveryAmount`, initial?.liquorDeliveryAmount || 0);
-  const [cashFloat, setCashFloat] = useRecoverableState(`${draftKey}.cashFloat`, initial?.cash.cashFloat ?? data.cashFloat);
+  const [draftFloat, setCashFloat] = useRecoverableState(`${draftKey}.cashFloat`, initial?.cash.cashFloat ?? data.cashFloat);
+  const cashFloat = shop ? initial?.cash.cashFloat ?? data.cashFloat : draftFloat;
   // 旧退避キーは消費するが、廃止した実在高を計算・確認・送信には使わない。
   const [, setLegacyActualCash] = useRecoverableState(`${draftKey}.actualCash`, 0);
   useEffect(() => { setLegacyActualCash(0); }, [setLegacyActualCash]);
@@ -318,8 +419,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const [jsonReading, setJsonReading] = useState(false);
   useUpdateDraftBusy(`${draftKey}.jsonReading`, jsonReading);
   const jsonImportSequence = useRef(0);
-  const latestClosings = useRef(data.closings);
-  latestClosings.current = data.closings;
+  const latestClosings = useRef(workspace.closings);
+  latestClosings.current = workspace.closings;
   const hasUnsavedDailyData = Boolean(initial || pos);
   useEffect(() => {
     onDirtyChange(hasUnsavedDailyData);
@@ -350,7 +451,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   };
   const mappingIssue = (source: (typeof references)[number]) => {
     const selected = mapping[source.id];
-    if (!selected) return "未照合";
+    if (!selected) return shop && source.kind === "regular" && !candidates(source).length
+      ? "在籍データを確認できません。経理またはOPに登録を依頼してください。" : "未照合";
     if (cancelledCastIds.has(selected)) return source.kind === "regular"
       ? "入店取消済みの在籍キャストです。正しい在籍キャストを選んでください。実際の勤務が体入の場合は、POSで勤務区分を訂正し、再出力した同じ営業日のJSONを取り込んでください。"
       : "入店取消済みのキャストです。正しいキャストを選んでください。";
@@ -369,15 +471,16 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     return value !== undefined && Number.isFinite(value) && value >= 0;
   });
   const invalidTrialBeautyExpenses = invalidTrialBeautyExpensesForRows(expenses, castRows);
-  const workflowLock = lockedMonthMessage(data, pos?.businessDate || initial?.businessDate || "");
+  const workflowLock = lockedMonthMessage(data, pos?.businessDate || initial?.businessDate || "", shop);
   const duplicateClosing = duplicateClosingForNewWorkflow(pos?.businessDate || "", initial, data.closings);
-  const duplicateMessage = duplicateClosing ? existingClosingSubmissionMessage(duplicateClosing) : "";
-  const registrationBusy = busy || jsonReading || Boolean(pendingTrial);
+  const duplicateMessage = shop ? (current?.day?.duplicate || duplicateClosing ? shopDuplicate : "")
+    : duplicateClosing ? existingClosingSubmissionMessage(duplicateClosing) : "";
+  const registrationBusy = busy || jsonReading || waitingForDay || Boolean(pendingTrial);
   useEffect(() => {
     if ((workflowLock || hasCancelledMapping) && stage !== "json") setStage("json");
   }, [stage, workflowLock, hasCancelledMapping]);
 
-  const hydrateMapping = (closing: PosClosingV3) => {
+  const hydrateMapping = (closing: PosClosingV3, casts = data.casts) => {
     const auto: Record<string, string> = {};
     const retainedMapping = retainCurrentCastMappingForJson(pos, closing, mapping);
     const reeditSourcePos = initial?.businessDate === closing.businessDate
@@ -406,7 +509,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
         }
         // 同日に同名の体入がいる場合は、POS・マスタのどちらが複数でも自動決定しない。
         if (hasSameNameTrial(sources, source)) return;
-        const matches = castCandidatesOnDate(data.casts, closing.businessDate, source);
+        const matches = castCandidatesOnDate(casts, closing.businessDate, source);
         if (matches.length === 1) auto[source.id] = matches[0].id;
       }
     });
@@ -414,6 +517,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   };
 
   const resetDailyInputsForDifferentDate = () => {
+    trialDrafts?.cast[1](null);
+    trialDrafts?.staff[1](null);
     setSpecialCosts({});
     setCastRows([]);
     setCastRowsSourcePos(null);
@@ -496,26 +601,13 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
         masterId: savedSnapshot.masterId,
         name: savedSnapshot.name,
         kind: savedSnapshot.kind,
-        hourlyRate: savedSnapshot.hourlyRate,
-        introducer: savedSnapshot.introducer
+        hourlyRate: shop && source.kind !== "trial" ? 0 : savedSnapshot.hourlyRate,
+        introducer: shop ? undefined : savedSnapshot.introducer
       }];
-      const monthlyIntroducer = castIntroducerOverrideForMonth(cast, month);
-      const introducer = monthlyIntroducer === undefined
-        ? data.introducers.find((row) => row.id === cast?.introducerId)
-        : undefined;
       return [source.id, {
         masterId: cast?.id || "", name: cast?.name || source.name, kind: source.kind,
-        hourlyRate: source.kind === "trial" ? trialRateOnDate(cast, pos.businessDate) : rateForMonth(cast?.hourlyRates || {}, month),
-        introducer: introducer ? {
-          id: introducer.id,
-          name: introducer.name,
-          feeType: introducer.feeType,
-          attendanceAdvisoryEnabled: introducer.attendanceAdvisoryEnabled,
-          entryAdvisoryEnabled: introducer.entryAdvisoryEnabled,
-          attendanceAdvisoryFee: introducer.attendanceAdvisoryEnabled ? cast?.attendanceAdvisoryFee || 0 : 0,
-          entryAdvisoryFee: introducer.entryAdvisoryEnabled ? cast?.entryAdvisoryFee || 0 : 0
-        } : monthlyIntroducer && data.introducers.some((row) => row.id === monthlyIntroducer.id)
-          ? monthlyIntroducer : undefined
+        hourlyRate: source.kind === "trial" ? trialRateOnDate(cast, pos.businessDate) : shop ? 0 : rateForMonth(cast?.hourlyRates || {}, month),
+        introducer: shop ? undefined : dailyCastIntroducer(cast, month, data.introducers),
       }];
     }));
     const generatedRows = buildDailyCasts(pos, details, data.liquor, occurrenceSpecialCosts(pos, specialCosts));
@@ -553,9 +645,11 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     const keepTrialInputs = staff.status === "trial" && (recordedWork?.kind === "trial" || editedTrialStaff.includes(id));
     const savedRate = keepTrialInputs ? currentWork?.hourlyRate ?? recordedWork?.hourlyRate : undefined;
     const rate = staff.status === "trial" ? savedRate ?? trialRateOnDate(staff, pos?.businessDate || "")
-      : month < STAFF_MONTHLY_RATES_START_MONTH ? recordedWork?.hourlyRate ?? currentWork?.hourlyRate ?? staff.hourlyRate ?? 0
+      : shop ? 0 : month < STAFF_MONTHLY_RATES_START_MONTH ? recordedWork?.hourlyRate ?? currentWork?.hourlyRate ?? staff.hourlyRate ?? 0
         : staffMonthlyRateForMonth(staff, month);
-    if (!Number.isFinite(rate) || rate <= 0) return setError(`${staff.name}の${staff.status === "trial" ? "体入時給" : `${month}月度の時給`}が未設定です。共通フォームで正しい時給を確認してください。`);
+    if ((!shop || staff.status === "trial") && (!Number.isFinite(rate) || rate <= 0)) return setError(shop
+      ? `${staff.name}の体入時給を確認できません。経理またはOPに確認を依頼してください。`
+      : `${staff.name}の${staff.status === "trial" ? "体入時給" : `${month}月度の時給`}が未設定です。共通フォームで正しい時給を確認してください。`);
     // 勤務を追加し直しても支払実績は再計算しない。明示的に修正した日払いも維持する。
     const dailyPayment = staff.status === "trial" && !recordedWork && !keepTrialInputs
       ? floorYen(rate * hours) : currentWork?.dailyPayment ?? recordedWork?.dailyPayment ?? 0;
@@ -587,13 +681,16 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   const driverDailyPayments = driverWork.reduce((sum, row) => sum + row.dailyPayment, 0);
   const fundingContextState = useMemo<{ context?: Omit<CashFundingContext, "openingPersonalDebt"> & { openingPersonalDebt: number | null }; error: string }>(() => {
     if (!pos) return { error: "" };
+    if (shop) return current?.day?.cashContext
+      ? { context: current.day.cashContext, error: "" }
+      : { error: "前営業日の現金情報を確認できません。最新データを読み込んでください。" };
     try {
       const context = cashFundingDraftContext(data.closings, pos.businessDate, cashFloat, initial?.id);
       return { context, error: "" };
     } catch (caught) {
       return { error: caught instanceof Error ? caught.message : "前営業日の現金情報を確認できません。入力を保持しています。最新データを確認してください。" };
     }
-  }, [cashFloat, data.closings, initial, pos]);
+  }, [cashFloat, data.closings, initial, pos, shop, current]);
   const cashInputs = pos ? { sales: pos.sales, cashFloat, expenses: expenseTotal, regularDailyPayments, trialDailyPayments, staffDailyPayments, employeeDailyPayments, driverDailyPayments, dispatchCastPayment, dispatchStaffPayment, dispatchFee, actualClosingCash: 0 } : null;
   const fundingInputs = { companyReplenishment, personalReplenishment, companyTransfer };
   const calculatedCash: CashReconciliation | null = cashInputs ? calculateCash(cashInputs) : null;
@@ -622,11 +719,13 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   }
   const contextDifferences = draftContext && initial?.cash.funding
     ? (Object.keys(draftContext) as Array<keyof CashFundingContext>).filter((key) => draftContext[key] !== initial.cash.funding![key]) : [];
-  const contextKey = JSON.stringify({ date: pos?.businessDate, draftContext, recorded: initial?.cash.funding });
+  const previousCashChanged = current?.day?.previousCashChanged;
+  if (previousCashChanged && !contextDifferences.includes("previousClosingCash")) contextDifferences.push("previousClosingCash");
+  const contextKey = JSON.stringify({ date: pos?.businessDate, draftContext, recorded: initial?.cash.funding, previousCashChanged });
   useEffect(() => { setConfirmedContextKey(""); }, [contextKey]);
   const contextConfirmed = contextDifferences.length === 0 || confirmedContextKey === contextKey;
   const cashForValidation = unconfirmedCash?.funding ? { ...unconfirmedCash, funding: { ...unconfirmedCash.funding, confirmed: true } } : unconfirmedCash;
-  const cashChanged = Boolean(initial && cashForValidation?.funding && !sameCashReconciliation(initial.cash, cashForValidation));
+  const cashChanged = Boolean(initial && cashForValidation?.funding && (previousCashChanged || !sameCashReconciliation(initial.cash, cashForValidation)));
   const provisionalClosing: DailyClosing | undefined = pos && cashForValidation?.funding ? {
     id: initial?.id || `daily_${pos.businessDate.replaceAll("-", "")}`, businessDate: pos.businessDate,
     status: "submitted", submissionId: pos.submissionId, checksum: pos.checksum, sales: pos.sales,
@@ -635,7 +734,8 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     dispatchFee, liquorDeliveryAmount, cash: cashForValidation, posSnapshot: pos, updatedAt: initial?.updatedAt || "",
   } : undefined;
   let impacts: ReturnType<typeof cashChangeImpacts> = [];
-  if (provisionalClosing) {
+  // 店舗では他の営業日の明細を受信しない。全日次を使う検査は送信時にサーバーで行う。
+  if (provisionalClosing && !shop) {
     try {
       impacts = cashChangeImpacts(initial, provisionalClosing, data.closings);
       assertCashLedgerChange(initial, provisionalClosing, data.closings, data.monthStates);
@@ -671,7 +771,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     setPendingTrial({ ...result, kind, businessDate: closing.businessDate, submissionId: closing.submissionId });
   };
   useEffect(() => {
-    if (!pendingTrial || busy) return;
+    if (!pendingTrial || busy || waitingForDay) return;
     setPendingTrial(null);
     const { id, name, rate, businessDate, submissionId, sourceId, startTime, endTime } = pendingTrial;
     const unavailable = `体入登録後に「${name}」の営業日・対象を確認できませんでした。再登録せず、照合または勤務の選択欄を確認してください。`;
@@ -697,7 +797,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
   });
 
   const submit = async () => {
-    if (!pos || !cash) return;
+    if (!pos || !cash || waitingForDay) return;
     if (workflowLock) return setError(workflowLock);
     if (duplicateMessage) return setError(duplicateMessage);
     if (!canSubmitCash) {
@@ -715,16 +815,26 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       staffDailyPaymentTotal: staffWork.reduce((sum, row) => sum + row.dailyPayment, 0), dispatchStaffPayment, dispatchCastPayment, dispatchFee,
       liquorDeliveryAmount, cash, ...(cashChanged ? { cashRevisionReason: cashRevisionReason.trim() } : {}), posSnapshot: pos, updatedAt: new Date().toISOString()
     };
-    const saved = await run(() => submitClosing(value, user, initial?.updatedAt), `${pos.businessDate}のデータを経理へ送信しました。`);
-    if (saved) {
+    let shopSubmitted = false;
+    const saved = await run(async () => {
+      if (!shop) return submitClosing(value, user, initial?.updatedAt);
+      await shopRequest("submit", { value, expectedUpdatedAt: initial?.updatedAt });
+      shopSubmitted = true;
+    }, `${pos.businessDate}のデータを経理へ送信しました。`);
+    // 送信後の一覧再読込が失敗しても、店舗には送信済み明細を残さない。
+    if (saved || shopSubmitted) {
       // 新規作成は親のkeyが"new"のままで再マウントされないため、翌営業日へ入力を残さない。
       resetDailyInputsForDifferentDate();
       setMapping({});
       setAllowInitialSnapshotMapping(false);
+      setLookup(null);
       setPos(null);
       setError("");
       setStage("json");
-      onFinished();
+      onFinished(shopSubmitted);
+    } else if (shop) {
+      // 通信失敗時には別端末の再送や状態変更も考慮し、再表示前に権限を再照合する。
+      setLookup(null);
     }
   };
 
@@ -737,6 +847,24 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
     ...(cashChanged ? { cashRevisionReason: cashRevisionReason.trim() } : {}),
     posSnapshot: pos, updatedAt: new Date().toISOString(),
   } : undefined;
+
+  if (shop && pos && (waitingForDay || duplicateMessage)) {
+    const problem = current?.error || duplicateMessage;
+    return <Card title={initial ? `${initial.businessDate} 再編集` : "当日営業データ作成"}>
+      {problem ? <>
+        <p className="notice warn" role="alert">{problem}</p>
+        <div className="actions">
+          <button className="button secondary" disabled={busy} onClick={() => setLookup(null)}>営業日の情報を再取得</button>
+          <button className="button secondary" disabled={busy} onClick={() => {
+            if (!window.confirm("この営業日の未保存の入力を破棄して終了しますか？")) return;
+            resetDailyInputsForDifferentDate();
+            setLookup(null); setMapping({}); setAllowInitialSnapshotMapping(false); setPos(null); setError(""); setStage("json");
+            onFinished();
+          }}>入力を破棄して終了</button>
+        </div>
+      </> : <p role="status">営業日の情報を確認しています…</p>}
+    </Card>;
+  }
 
   return <Card title={initial ? `${initial.businessDate} 再編集` : "当日営業データ作成"} description="POS JSONの照合から現金の補充・返済実績・確認まで順番に入力します。" action={initial ? <button className="button secondary" disabled={busy} onClick={() => { if (window.confirm("保存していない再編集内容を破棄して終了しますか？")) onFinished(); }}>再編集を終了</button> : null}>
     <div className="stepper">{(["json", "details", "cash", "preview"] as Stage[]).map((value, index) => <span key={value} className={visibleStage === value ? "active" : ""}><b>{index + 1}</b>{["JSON取込", "店舗データ", "現金照合", "送信確認"][index]}</span>)}</div>
@@ -752,7 +880,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       setConfirmedCashKey(""); setStage("details"); setError("");
     }} />
     {workflowLock && <div className="notice warn"><strong>この営業日は編集できません。</strong><br />{workflowLock}</div>}
-    {duplicateMessage && <div className="notice warn" role="alert"><strong>この営業日の送信済みデータがあります。</strong><p>{duplicateMessage}</p><p>現在の入力は保持していますが、この新規作成画面からは送信できません。</p><a className="text-button" href="#store-sent-data">送信済みデータを確認</a></div>}
+    {!shop && duplicateMessage && <div className="notice warn" role="alert"><strong>この営業日の送信済みデータがあります。</strong><p>{duplicateMessage}</p><p>現在の入力は保持していますが、この新規作成画面からは送信できません。</p><a className="text-button" href="#store-sent-data">送信済みデータを確認</a></div>}
     {visibleStage === "json" && <div className="stack section-pad">
       {initial && !initial.posSnapshot && <div className="notice warn">この旧データにはPOS原本が保存されていません。再編集するには、同じ営業日のPOS JSONをもう一度取り込んでください。既存データは送信を完了するまで変更されません。商品との一致を検証できない今回のみの特別原価は、安全のため再入力が必要です。</div>}
       {(initial || pos) && <div className="notice warn">同じ営業日のJSONを再取込しても、入力済みの店舗データと補充・会社入金額・返済実績は保持されます。勤務・指名本数・商品配賦などPOS由来の項目だけを再計算します。現金の一致確認はやり直してください。</div>}
@@ -767,19 +895,27 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
           if (sequence !== jsonImportSequence.current) return;
           if (initial && parsed.businessDate !== initial.businessDate) throw new Error(`再編集対象は${initial.businessDate}です。同じ営業日のPOS JSONを選択してください。`);
           const existing = duplicateClosingForNewWorkflow(parsed.businessDate, initial, latestClosings.current);
-          if (existing) throw new Error(existingClosingSubmissionMessage(existing));
+          if (existing) throw new Error(shop ? shopDuplicate : existingClosingSubmissionMessage(existing));
           const previousDate = pos?.businessDate || initial?.businessDate || "";
           if (initial || pos) {
             if (!window.confirm(jsonReimportConfirmation(previousDate, parsed.businessDate))) return;
           }
+          // 読み込んだ日が重複・権限外のときは、先に作業していた日の入力を残す。
+          const day = shop ? await readShopDay(parsed, initial) : undefined;
+          if (sequence !== jsonImportSequence.current) return;
+          if (day?.duplicate) throw new Error(shopDuplicate);
           const changedDate = shouldResetDailyInputsForJson(previousDate, parsed.businessDate);
           if (changedDate) resetDailyInputsForDifferentDate();
           else setSpecialCosts((current) => retainMatchingSpecialCosts(pos, parsed, current));
           setConfirmedCashKey("");
           const isSameEditedDay = Boolean(initial && parsed.businessDate === initial.businessDate);
           setAllowInitialSnapshotMapping(isSameEditedDay);
+          if (day) {
+            setLookup({ workspace, pos: parsed, day });
+            if (!initial) setCashFloat(day.data.cashFloat);
+          }
           setPos(parsed);
-          hydrateMapping(parsed);
+          hydrateMapping(parsed, day?.data.casts);
           setError("");
         } catch (caught) {
           // 読込失敗時は、編集中の営業日データや手入力を破棄しない。
@@ -816,9 +952,9 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
           </tr>;
         })}</Table>
         {!workflowLock && !duplicateMessage && unmatchedTrialTargets.length > 0 && <TrialRegistration
-          kind="cast" businessDate={pos.businessDate} data={data} user={user} busy={registrationBusy} run={run}
+          kind="cast" shop={shop} draftState={trialDrafts?.cast} businessDate={pos.businessDate} data={data} user={user} busy={registrationBusy} run={run}
           targets={unmatchedTrialTargets} onRegistered={(result) => queueTrial("cast", pos, result)} />}
-        {missingBottles.length > 0 && <><h3>酒代原価未登録</h3><div className="notice error">マスタ未登録のボトルがあります。共通フォームへ登録するか、今回のみの特別原価を入力してください。同じ商品IDでも会計内の注文1件ごとに個別保存します。</div><Table headers={["会計", "区分", "ボトル", "数量", "販売額", "今回のみの単価原価"]}>{missingBottles.map((bottle) => {
+        {missingBottles.length > 0 && <><h3>酒代原価未登録</h3><div className="notice error">マスタ未登録のボトルがあります。{shop ? "経理またはOPに登録を依頼するか、" : "共通フォームへ登録するか、"}今回のみの特別原価を入力してください。同じ商品IDでも会計内の注文1件ごとに個別保存します。</div><Table headers={["会計", "区分", "ボトル", "数量", "販売額", "今回のみの単価原価"]}>{missingBottles.map((bottle) => {
           const current = specialCostValue(specialCosts, bottle);
           return <tr key={bottle.sourceKey}><td>{bottle.transaction.tableLabel || bottle.transaction.transactionId}</td><td>{bottle.item.category === "champagneWine" ? "シャンパン・ワイン" : "キープボトル"}</td><td>{bottle.item.label}</td><td>{bottle.item.quantity}</td><td>{yen.format(bottle.item.price * bottle.item.quantity)}</td><td><MoneyInput value={current ?? 0} onChange={(value) => setSpecialCosts((costs) => ({ ...costs, [bottle.sourceKey]: value }))} /></td></tr>;
         })}</Table></>}
@@ -834,7 +970,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
           onChange={(hourlyRate) => updateCast(row.posCastId, { hourlyRate, trialRateCorrected: true })} /></label>}
       </td><td>{row.honShimeiCount}本</td><td>{row.banaiShimeiCount}本</td><td>{row.dohanCount}本</td><td><MoneyInput value={row.honShimeiSales} step={10} onChange={(value) => updateCast(row.posCastId, { honShimeiSales: value })} /></td><td><MoneyInput value={row.jonaiExtensionSales} step={10} onChange={(value) => updateCast(row.posCastId, { jonaiExtensionSales: value })} /></td><td><CastProductSummary row={row} pos={pos} /></td><td>{row.beautyAllowance > 0 && <>{yen.format(row.beautyAllowance)}<br /><small>旧日次入力を保持</small><br /></>}<small>{row.kind === "trial" ? "当日経費で登録" : "美容室手当画面で登録・編集"}</small></td><td><MoneyInput value={row.dailyPayment} onChange={(value) => updateCast(row.posCastId, { dailyPayment: value })} /></td><td><MoneyInput value={row.advancePayment} onChange={(value) => updateCast(row.posCastId, { advancePayment: value })} /></td><td>{yen.format(row.transportFee)}<br /><small>送迎画面で登録・編集</small></td></tr>)}</Table>
       <h3>スタッフ勤務・日払い</h3>
-      <p className="muted compact-text">登録時時給は店舗入力時の保存値です。在籍スタッフの未確定月（2026年9月以降）は月度時給で給与計算します。</p>
+      {!shop && <p className="muted compact-text">登録時時給は店舗入力時の保存値です。在籍スタッフの未確定月（2026年9月以降）は月度時給で給与計算します。</p>}
       <div className="grid form-row">
         <Field label="スタッフ"><select className="input" value={staffId} onChange={(e) => setStaffId(e.target.value)}>
           <option value="">選択</option>
@@ -847,10 +983,10 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
         <Field label="退勤"><input className="input" type="time" value={staffEnd} onChange={(e) => setStaffEnd(e.target.value)} /></Field>
         <button className="button compact" disabled={registrationBusy} onClick={addStaff}>追加</button>
       </div>
-      <Table headers={["スタッフ", "区分", "出勤", "退勤", "勤務", "登録時時給", "日払い", "操作"]}>{staffWork.map((row) => <tr key={row.staffId}>
+      <Table headers={["スタッフ", "区分", "出勤", "退勤", "勤務", shop ? "体入時給" : "登録時時給", "日払い", "操作"]}>{staffWork.map((row) => <tr key={row.staffId}>
         <td>{row.name}</td><td>{row.kind === "trial" ? "体入" : "在籍"}</td><td>{row.startTime}</td><td>{row.endTime}</td><td>{row.hours}時間</td>
         <td>{row.kind === "trial" ? <label><small>体入時給</small><MoneyInput value={row.hourlyRate} min={1} disabled={registrationBusy}
-          onChange={(hourlyRate) => updateStaff(row, { hourlyRate })} /></label> : yen.format(row.hourlyRate)}</td>
+          onChange={(hourlyRate) => updateStaff(row, { hourlyRate })} /></label> : shop ? "—" : yen.format(row.hourlyRate)}</td>
         <td><MoneyInput value={row.dailyPayment} disabled={registrationBusy} onChange={(dailyPayment) => updateStaff(row, { dailyPayment })} />
           {row.kind === "trial" && <small>{initial?.staffWork.some((recorded) => recorded.staffId === row.staffId)
             ? "保存済みの日払い額を保持（時給給与との差額は月次精算）" : "時給訂正後は実際の日払い額を確認してください。"}</small>}</td>
@@ -859,13 +995,27 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
           setEditedTrialStaff((ids) => ids.filter((id) => id !== row.staffId));
         }}>削除</button></td>
       </tr>)}</Table>
-      {!duplicateMessage && <TrialRegistration kind="staff" businessDate={pos.businessDate} data={data} user={user}
+      {!duplicateMessage && <TrialRegistration kind="staff" shop={shop} draftState={trialDrafts?.staff} businessDate={pos.businessDate} data={data} user={user}
         busy={registrationBusy} run={run} onRegistered={(result) => queueTrial("staff", pos, result)} />}
       <h3>社員日払い</h3>
       <div className="grid form-row"><Field label="社員"><select className="input" value={employeeId} onChange={(event) => setEmployeeId(event.target.value)}><option value="">選択</option>{employeeCandidates.filter((employee) => !employeePayments.some((row) => row.staffId === employee.id)).map((employee) => <option key={employee.id} value={employee.id}>{employee.name}</option>)}</select></Field><Field label="社員日払い額"><MoneyInput value={employeeAmount} onChange={setEmployeeAmount} /></Field><button className="button compact" disabled={busy} onClick={addEmployeePayment}>社員日払いを追加</button></div>
       <Table headers={["社員", "日払い", "操作"]}>{employeePayments.map((row) => <tr key={row.staffId}><td>{row.name}</td><td><MoneyInput value={row.dailyPayment} onChange={(value) => setEmployeePayments((rows) => rows.map((item) => item.staffId === row.staffId ? { ...item, dailyPayment: value } : item))} /></td><td><button className="button danger mini" onClick={() => setEmployeePayments((rows) => rows.filter((item) => item.staffId !== row.staffId))}>削除</button></td></tr>)}</Table>
       <div className="right-total">社員日払い合計 <strong>{yen.format(employeeDailyPayments)}</strong></div>
-      <h3>送迎ドライバー・日払い</h3><div className="check-grid">{data.drivers.filter((row) => activeOnBusinessDate(row.hiredAt, row.departedAt)).map((row) => { const selected = driverWork.some((item) => item.driverId === row.id); return <label className="select-card" key={row.id}><input type="checkbox" checked={selected} onChange={(e) => setDriverWork(e.target.checked ? [...driverWork.filter((item) => item.driverId !== row.id), { driverId: row.id, name: row.name, dailyRate: row.dailyRate, dailyPayment: 0 }] : driverWork.filter((item) => item.driverId !== row.id))} /><span>{row.name}<small>日給 {yen.format(row.dailyRate)}</small></span></label>; })}</div><Table headers={["ドライバー", "日給", "日払い", "操作"]}>{driverWork.map((row) => <tr key={row.driverId}><td>{row.name}</td><td>{yen.format(row.dailyRate)}</td><td><MoneyInput value={row.dailyPayment} onChange={(value) => setDriverWork((rows) => rows.map((item) => item.driverId === row.driverId ? { ...item, dailyPayment: value } : item))} /></td><td><button className="button danger mini" onClick={() => setDriverWork((rows) => rows.filter((item) => item.driverId !== row.driverId))}>削除</button></td></tr>)}</Table>
+      <h3>送迎ドライバー・日払い</h3>
+      <div className="check-grid">{data.drivers.filter((row) => activeOnBusinessDate(row.hiredAt, row.departedAt)).map((row) => {
+        const selected = driverWork.some((item) => item.driverId === row.id);
+        return <label className="select-card" key={row.id}>
+          <input type="checkbox" checked={selected} onChange={(e) => setDriverWork(e.target.checked
+            ? [...driverWork.filter((item) => item.driverId !== row.id), { driverId: row.id, name: row.name, dailyRate: shop ? 0 : row.dailyRate, dailyPayment: 0 }]
+            : driverWork.filter((item) => item.driverId !== row.id))} />
+          <span>{row.name}{!shop && <small>日給 {yen.format(row.dailyRate)}</small>}</span>
+        </label>;
+      })}</div>
+      <Table headers={shop ? ["ドライバー", "日払い", "操作"] : ["ドライバー", "日給", "日払い", "操作"]}>{driverWork.map((row) =>
+        <tr key={row.driverId}><td>{row.name}</td>{!shop && <td>{yen.format(row.dailyRate)}</td>}
+          <td><MoneyInput value={row.dailyPayment} onChange={(value) => setDriverWork((rows) => rows.map((item) => item.driverId === row.driverId ? { ...item, dailyPayment: value } : item))} /></td>
+          <td><button className="button danger mini" onClick={() => setDriverWork((rows) => rows.filter((item) => item.driverId !== row.driverId))}>削除</button></td>
+        </tr>)}</Table>
       <h3>当日経費</h3><div className="grid form-row expense-row"><Field label="勘定科目"><select className="input" value={expenseCategory} onChange={(e) => { setExpenseCategory(e.target.value as ExpenseCategory); setExpensePayee(""); setExpensePersonId(""); }}>{Object.entries(expenseLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>{expenseCategory === "beautyTrial" ? <Field label="対象の体入キャスト"><select className="input" value={expensePersonId} onChange={(e) => setExpensePersonId(e.target.value)}><option value="">選択</option>{castRows.filter((row) => row.kind === "trial").map((row) => <option key={row.posCastId} value={row.posCastId}>{row.name}</option>)}</select></Field> : <Field label="支払先"><input className="input" value={expensePayee} onChange={(e) => setExpensePayee(e.target.value)} /></Field>}<Field label="金額"><MoneyInput value={expenseAmount} onChange={setExpenseAmount} /></Field><button className="button compact" onClick={addExpense}>追加</button></div><Table headers={["勘定科目", "支払先", "金額", "操作"]}>{expenses.map((row) => <tr key={row.id}><td>{expenseLabels[row.category]}</td><td>{row.payee}</td><td>{yen.format(row.amount)}</td><td><button className="button danger mini" onClick={() => setExpenses((rows) => rows.filter((item) => item.id !== row.id))}>削除</button></td></tr>)}</Table><div className="right-total">経費総計 <strong>{yen.format(expenseTotal)}</strong></div>
       <h3>派遣・納品書</h3><div className="grid four"><Field label="派遣スタッフ支払"><MoneyInput value={dispatchStaffPayment} onChange={setDispatchStaffPayment} /></Field><Field label="派遣キャスト支払"><MoneyInput value={dispatchCastPayment} onChange={setDispatchCastPayment} /></Field><Field label="派遣手数料"><MoneyInput value={dispatchFee} onChange={setDispatchFee} /></Field><Field label="酒代納品書分"><MoneyInput value={liquorDeliveryAmount} onChange={setLiquorDeliveryAmount} /></Field></div>
       <div className="actions spread"><button className="button secondary" disabled={registrationBusy} onClick={() => { setError(""); setStage("json"); }}>入力を保持してキャスト照合へ戻る</button><button className="button" disabled={registrationBusy || Boolean(duplicateMessage)} title={duplicateMessage || undefined} onClick={() => { if (duplicateMessage) return setError(duplicateMessage); if (!ensureCurrentReferences()) return; setCastRows((rows) => rows.map((row) => ({ ...row, honShimeiSales: floorTen(row.honShimeiSales), jonaiExtensionSales: floorTen(row.jonaiExtensionSales), dailyPayment: row.kind === "trial" ? floorYen(row.dailyPayment) : row.dailyPayment }))); setError(""); setStage("cash"); }}>店舗データを確認して現金照合へ</button></div>
@@ -883,7 +1033,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       }}>退避金額を実績と確認して適用</button></div>}
       {draftContext && <div className="summary-strip"><span><small>前営業日</small><strong>{draftContext.previousBusinessDate || "記録なし"}</strong></span><span><small>開店前の不足額</small><strong>{yen.format(draftContext.openingShortfall)}</strong></span><span><small>前営業日からの個人立替未返済</small><strong>{draftContext.openingPersonalDebt === null ? "実績入力が必要" : yen.format(draftContext.openingPersonalDebt)}</strong></span></div>}
       {draftContext?.openingPersonalDebt === null && <Field label="営業開始時の個人未返済額"><CashAmountInput value={openingPersonalDebt} onChange={setOpeningPersonalDebt} /><small>過去の不足額からは推定しません。当時の記録を確認し、未返済がなければ0円を入力してください。</small></Field>}
-      {contextDifferences.length > 0 && <div className="notice warn"><strong>前営業日の前提が保存時から変わっています。返済実績は変更していません。</strong><CashContextTable before={initial?.cash.funding} after={draftContext} /><label className="check-row"><input type="checkbox" checked={contextConfirmed} disabled={busy} onChange={(event) => setConfirmedContextKey(event.target.checked ? contextKey : "")} />保存時と最新の前提の差分を確認しました</label></div>}
+      {contextDifferences.length > 0 && <div className="notice warn"><strong>{previousCashChanged ? "前営業日の現金残額が変更されています。" : "前営業日の前提が保存時から変わっています。"}返済実績は変更していません。</strong><CashContextTable shop={shop} before={initial?.cash.funding} after={draftContext} /><label className="check-row"><input type="checkbox" checked={contextConfirmed} disabled={busy} onChange={(event) => setConfirmedContextKey(event.target.checked ? contextKey : "")} />保存時と最新の前提の差分を確認しました</label></div>}
       <div className="grid form-row">
         <Field label="開店前の会社補充（返済不要）"><CashAmountInput value={companyReplenishment} onChange={setCompanyReplenishment} /></Field>
         <Field label="開店前の個人立替補充"><CashAmountInput value={personalReplenishment} onChange={setPersonalReplenishment} /></Field>
@@ -924,7 +1074,7 @@ function DailyWorkflow({ data, user, busy, run, initial, onFinished, onDirtyChan
       {!cashConfirmed && <div className="notice warn">現金の一致確認が必要です。入力・前提の変更や画面の再読込・復元後は、もう一度確認してください。</div>}
       <div className="actions spread"><button className="button secondary" onClick={() => setStage("details")}>店舗データへ戻る</button><button className="button" disabled={busy || !canSubmitCash} onClick={() => { if (canSubmitCash) setStage("preview"); }}>現金照合内容を確認して送信確認へ</button></div>
     </div>}
-    {previewClosing && <div className="stack section-pad"><DailyPreview closing={previewClosing} allowancePreview={projectDailyWorkAllowances(data, previewClosing)} /><div className="actions spread"><button className="button secondary" onClick={() => setStage("cash")}>現金照合へ戻る</button><button className="button submit-button" disabled={busy || !canSubmitCash} onClick={() => void submit()}>{busy ? "送信中…" : "確認済み・経理へ送信"}</button></div></div>}
+    {previewClosing && <div className="stack section-pad"><DailyPreview closing={previewClosing} shop={shop} allowancePreview={projectDailyWorkAllowances(data, previewClosing)} /><div className="actions spread"><button className="button secondary" onClick={() => setStage("cash")}>現金照合へ戻る</button><button className="button submit-button" disabled={busy || !canSubmitCash} onClick={() => void submit()}>{busy ? "送信中…" : shop && initial ? "確認済み・経理へ再送" : "確認済み・経理へ送信"}</button></div></div>}
   </Card>;
 }
 
@@ -936,13 +1086,14 @@ function CashAmountInput({ value, onChange }: { value: number | null; onChange: 
   }} />;
 }
 
-function CashContextTable({ before, after }: { before?: Partial<CashFundingContext>; after?: Omit<CashFundingContext, "openingPersonalDebt"> & { openingPersonalDebt: number | null } }) {
+function CashContextTable({ before, after, shop }: { shop?: boolean; before?: Partial<CashFundingContext>; after?: Omit<CashFundingContext, "openingPersonalDebt"> & { openingPersonalDebt: number | null } }) {
   const labels: Array<[keyof CashFundingContext, string]> = [["previousBusinessDate", "前営業日"], ["previousClosingCash", "前営業日の現金残額"], ["openingShortfall", "開店前の不足額"], ["openingPersonalDebt", "開始時の個人未返済額"]];
   const display = (value: string | number | null | undefined) => typeof value === "number" ? yen.format(value) : value || "未確認";
-  return <Table headers={["前提", "保存時", "最新"]}>{labels.map(([key, label]) => <tr key={key}><td>{label}</td><td>{display(before?.[key])}</td><td>{display(after?.[key])}</td></tr>)}</Table>;
+  return <Table headers={["前提", "保存時", "最新"]}>{labels.filter(([key]) => !shop || key !== "previousClosingCash").map(([key, label]) => <tr key={key}><td>{label}</td><td>{display(before?.[key])}</td><td>{display(after?.[key])}</td></tr>)}</Table>;
 }
 
-export function DailyPreview({ closing, allowancePreview }: {
+export function DailyPreview({ closing, allowancePreview, shop = false }: {
+  shop?: boolean;
   closing: DailyClosing;
   allowancePreview?: ReturnType<typeof projectDailyWorkAllowances>;
 }) {
@@ -1003,13 +1154,13 @@ export function DailyPreview({ closing, allowancePreview }: {
       <td>—</td><td>—</td><td>—</td>
     </tr>]}</Table>
     <h3>スタッフ</h3>
-    <p className="muted compact-text">登録時時給は店舗入力時の保存値です。在籍スタッフの未確定月（2026年9月以降）は月度時給で給与計算します。</p>
-    <Table headers={["名前", "区分", "出勤", "退勤", "勤務時間", "登録時時給", "日払い"]}>{closing.staffWork.map((row) => <tr key={row.staffId}><td>{row.name}</td><td>{row.kind === "trial" ? "体入" : "在籍"}</td><td>{row.startTime}</td><td>{row.endTime}</td><td>{row.hours}時間</td><td>{yen.format(row.hourlyRate)}</td><td>{yen.format(row.dailyPayment)}</td></tr>)}</Table>
+    {!shop && <p className="muted compact-text">登録時時給は店舗入力時の保存値です。在籍スタッフの未確定月（2026年9月以降）は月度時給で給与計算します。</p>}
+    <Table headers={["名前", "区分", "出勤", "退勤", "勤務時間", shop ? "体入時給" : "登録時時給", "日払い"]}>{closing.staffWork.map((row) => <tr key={row.staffId}><td>{row.name}</td><td>{row.kind === "trial" ? "体入" : "在籍"}</td><td>{row.startTime}</td><td>{row.endTime}</td><td>{row.hours}時間</td><td>{shop && row.kind !== "trial" ? "—" : yen.format(row.hourlyRate)}</td><td>{yen.format(row.dailyPayment)}</td></tr>)}</Table>
     <h3>社員日払い</h3>
     <Table headers={["社員", "営業日", "日払い"]}>{(closing.employeePayments || []).map((row) => <tr key={row.staffId}><td>{row.name}</td><td>{closing.businessDate}</td><td>{yen.format(row.dailyPayment)}</td></tr>)}</Table>
     <div className="right-total">社員日払い合計 <strong>{yen.format((closing.employeePayments || []).reduce((sum, row) => sum + row.dailyPayment, 0))}</strong></div>
     <h3>送迎ドライバー</h3>
-    <Table headers={["名前", "日給", "日払い"]}>{closing.drivers.map((row) => <tr key={row.driverId}><td>{row.name}</td><td>{yen.format(row.dailyRate)}</td><td>{yen.format(row.dailyPayment)}</td></tr>)}</Table>
+    <Table headers={shop ? ["名前", "日払い"] : ["名前", "日給", "日払い"]}>{closing.drivers.map((row) => <tr key={row.driverId}><td>{row.name}</td>{!shop && <td>{yen.format(row.dailyRate)}</td>}<td>{yen.format(row.dailyPayment)}</td></tr>)}</Table>
     <h3>経費・派遣支払・納品書</h3>
     <Table headers={["区分", "支払先・内容", "金額"]}>{[
       ...closing.expenses.map((row) => <tr key={row.id}><td>{expenseLabels[row.category]}</td><td>{row.payee}</td><td>{yen.format(row.amount)}</td></tr>),

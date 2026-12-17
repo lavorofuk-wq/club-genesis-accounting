@@ -1,5 +1,3 @@
-"use client";
-
 import { getApps, initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import { getDatabase, ref } from "firebase/database";
@@ -26,7 +24,7 @@ const productionHosts = new Set([
 ]);
 
 export function isProductionEnvironment() {
-  return typeof window !== "undefined" && productionHosts.has(window.location.hostname);
+  return typeof window === "undefined" ? process.env.VERCEL_ENV === "production" : productionHosts.has(window.location.hostname);
 }
 
 export function environmentRoot() {

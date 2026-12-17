@@ -33,12 +33,15 @@ vi.mock("react", async (importOriginal) => {
   };
 });
 vi.mock("./update-drafts", () => ({ useUpdateDraftBusy: harness.busy }));
+vi.mock("@/lib/shop-client", () => ({ shopRequest: vi.fn() }));
 vi.mock("@/domain/cast-sales-ranking", async (original) => ({ ...await original<typeof import("@/domain/cast-sales-ranking")>(), buildCastSalesRanking: harness.build }));
 vi.mock("@/lib/xlsx/cast-sales-ranking", () => ({ createCastSalesRankingWorkbook: harness.create }));
 vi.mock("@/lib/xlsx/receipt-template", () => ({ downloadReceiptFile: harness.download }));
 vi.mock("@/lib/pdf/cast-sales-ranking", () => ({ createCastSalesRankingPdf: harness.pdf }));
 vi.mock("@/lib/pdf/download", () => ({ downloadRankingPdf: harness.downloadPdf }));
 import { CastSalesRankingExport } from "./cast-sales-ranking-export";
+import { ShopRanking } from "./shop-ranking";
+import { shopRequest } from "@/lib/shop-client";
 
 type Props = Parameters<typeof CastSalesRankingExport>[0];
 type Element = ReactElement<Record<string, any>>;
@@ -84,6 +87,46 @@ beforeEach(() => {
   harness.pdf.mockResolvedValue(new Uint8Array([4, 5, 6]));
 });
 
+describe("店舗の順位表の対象月と表示制御", () => {
+  const month = "2026-09";
+  function target() {
+    harness.cursor = 0;
+    const tree = ShopRanking({ busy: false });
+    const field = elements(tree).find((element) => element.type === "input" && element.props.type === "month")!;
+    field.props.onChange({ target: { value: month } });
+    harness.cursor = 0;
+    const selected = ShopRanking({ busy: false });
+    const panel = elements(selected).find((element) => element.props.month === month)!;
+    const component = panel.type as (props: Element["props"]) => ReactElement;
+    const cursor = harness.cursor;
+    return () => { harness.cursor = cursor; return component(panel.props); };
+  }
+
+  it.each(["open", "closed"])("選択月の集計結果だけで出力部を開く（%s）", async (status) => {
+    vi.mocked(shopRequest).mockResolvedValueOnce({ month, status, ranking: harness.ranking });
+    const view = target();
+    expect(text(view())).toContain("読み込んでいます");
+    await vi.waitFor(() => expect(view().type).toBe(CastSalesRankingExport));
+    expect(shopRequest).toHaveBeenCalledExactlyOnceWith("ranking", { month });
+    expect(view().props).toEqual({ month, preparedRanking: harness.ranking, disabledReason: "",
+      sourceLabel: status === "open" ? "承認済みデータ（未確定）" : "月次確定済み" });
+  });
+
+  it.each(["wrongMonth", "error", "unavailable", "missingRows"])("不正応答・エラーでは出力や詳細の開示をしない（%s）", async (mode) => {
+    if (mode === "error") vi.mocked(shopRequest).mockRejectedValueOnce(new Error("非公開の情報"));
+    else vi.mocked(shopRequest).mockResolvedValueOnce({
+      month: mode === "wrongMonth" ? "2026-08" : month,
+      status: mode === "unavailable" ? "unavailable" : "open",
+      ranking: mode === "missingRows" ? {} : harness.ranking,
+    });
+    const view = target();
+    view();
+    await vi.waitFor(() => expect(text(view())).toContain("順位表を取得できませんでした"));
+    expect(text(view())).not.toContain("非公開");
+    expect(view().type).not.toBe(CastSalesRankingExport);
+  });
+});
+
 describe("順位表のPDF出力とキャスト除外", () => {
   const pdfButton = (node: ReactNode) => button(node, "売上順位表をPDF出力");
   const pickerButton = (node: ReactNode) => button(node, "除外するキャストを選択");
@@ -106,6 +149,25 @@ describe("順位表のPDF出力とキャスト除外", () => {
     harness.cleanups.forEach((cleanup) => cleanup()); harness.cleanups = [];
     harness.effects.forEach((effect) => { const cleanup = effect(); if (cleanup) harness.cleanups.push(cleanup); });
   };
+
+  it("店舗の集計済み順位表だけで除外・再採番・両形式の出力ができる", async () => {
+    setup();
+    const value: Props = { month: "2026-09", sourceLabel: "未確定", disabledReason: "",
+      preparedRanking: { ...harness.ranking, rows: harness.ranking.rows.map((row) => ({
+        ...row, honShimeiSales: row.totalSales, jonaiExtensionSales: 0, additionalSales: 0, honShimeiCount: 1,
+        banaiShimeiCount: 0, dohanCount: 0, hours: 5,
+      })) } };
+    openPicker(value);
+    checkbox(render(value), "a").props.onChange();
+    closePicker(value);
+    button(render(value)).props.onClick();
+    await vi.waitFor(() => expect(harness.download).toHaveBeenCalledOnce());
+    pdfButton(render(value)).props.onClick();
+    await vi.waitFor(() => expect(harness.downloadPdf).toHaveBeenCalledOnce());
+    expect(harness.build).not.toHaveBeenCalled();
+    expect(harness.create.mock.calls[0][0].rows).toMatchObject([{ id: "b", rank: 1 }, { id: "c", rank: 1 }, { id: "zero", rank: 3 }]);
+    expect(harness.pdf.mock.calls[0][0]).toEqual(harness.create.mock.calls[0][0]);
+  });
 
   it.each(["xlsx", "pdf"] as const)("StrictMode相当の初回effect再実行後も初回の%s出力ボタンが機能する", async (format) => {
     const value = props(), initial = render(value);
