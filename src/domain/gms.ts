@@ -8,6 +8,7 @@ import { resolveCastAccountingInputs, castAccountingInputTotals, normalizeCastAc
 import { calculateCastWithholding } from "./cast-withholding";
 import { castIntroducerOverrideForMonth, castTrialRateOverrideForMonth } from "./cast-monthly";
 import { normalizeDailyEmployeePayments } from "./employee-payments";
+import { hasTrialDay, realBusinessDate } from "./trial-days";
 
 export type Role = "shop" | "accounting" | "op";
 export type PersonStatus = "active" | "trial" | "departed";
@@ -41,6 +42,8 @@ export type CastRecord = {
   hourlyRates: MonthlyRates;
   trialHourlyRate?: number;
   trialHourlyRates?: MonthlyRates;
+  /** 初回の trialDate とは別に、同月に再体入した営業日ごとの時給を保存する。 */
+  trialDailyRates?: Record<string, number>;
   introducerId?: string;
   monthlyIntroducers?: Record<string, NonNullable<DailyCast["introducer"]> | false>;
   attendanceAdvisoryFee?: number;
@@ -73,6 +76,8 @@ export type StaffRecord = {
   /** 在籍スタッフの月度時給。未設定月は直近の過去月から引き継ぐ。 */
   hourlyRates?: MonthlyRates;
   trialHourlyRate?: number;
+  /** 初回の trialDate とは別に、同月に再体入した営業日ごとの時給を保存する。 */
+  trialDailyRates?: Record<string, number>;
   convertedFromTrialId?: string;
   convertedToStaffId?: string;
   note: string;
@@ -109,11 +114,11 @@ export function staffCandidatesForBusinessDate(
   const staffById = new Map([...archivedStaff, ...staff].map((row) => [row.id, row]));
   return staff.filter((row) => {
     if (row.deletedAt) return false;
-    if (row.status === "trial") return row.trialDate === businessDate;
+    if (row.status === "trial") return hasTrialDay(row, businessDate);
     if (!row.hiredAt || row.hiredAt > businessDate || (row.departedAt && row.departedAt < businessDate)) return false;
-    if (row.convertedFromTrialId && row.trialDate === businessDate) return false;
+    if (row.convertedFromTrialId && hasTrialDay(row, businessDate)) return false;
     const sourceTrial = row.convertedFromTrialId ? staffById.get(row.convertedFromTrialId) : undefined;
-    return sourceTrial?.trialDate !== businessDate;
+    return !hasTrialDay(sourceTrial, businessDate);
   });
 }
 
@@ -278,6 +283,8 @@ export type DailyCast = {
   endTime: string;
   hours: number;
   hourlyRate: number;
+  /** 店舗でこの営業日の体入時給を訂正した場合だけ、旧月度設定より日次時給を優先する。 */
+  trialRateCorrected?: true;
   honShimeiCount: number;
   banaiShimeiCount: number;
   dohanCount: number;
@@ -602,8 +609,13 @@ export function normalizeDailyClosing(value: DailyClosing): DailyClosing {
     }
     const row = candidate as unknown as DailyCast & Record<string, unknown>;
     const label = `キャスト明細「${String(row.name || index + 1)}」`;
-    const { accountingCorrection: forbiddenCorrection, ...originalRow } = row;
+    const { accountingCorrection: forbiddenCorrection, trialRateCorrected, ...originalRow } = row;
     if (forbiddenCorrection !== undefined) integrityIssues.push(`${label}の店舗原本に経理訂正専用の情報が混在しています。原本を確認してください。`);
+    const correctedRate = trialRateCorrected === true && row.kind === "trial"
+      && Number.isSafeInteger(row.hourlyRate) && row.hourlyRate > 0;
+    if (trialRateCorrected !== undefined && !correctedRate) {
+      integrityIssues.push(`${label}の体入時給の訂正情報が不正です。勤務区分と時給を確認してください。`);
+    }
     const numeric = normalizeNumericFields(row, castNumericKeys, label);
     const bottles = storedList<unknown>(row.bottles).flatMap((bottleCandidate, bottleIndex): BottleAllocation[] => {
       if (!bottleCandidate || typeof bottleCandidate !== "object" || Array.isArray(bottleCandidate)) {
@@ -683,6 +695,7 @@ export function normalizeDailyClosing(value: DailyClosing): DailyClosing {
       : undefined;
     return [{
       ...originalRow,
+      ...(correctedRate ? { trialRateCorrected: true as const } : {}),
       masterId: String(row.masterId || ""),
       posCastId: String(row.posCastId || ""),
       name: String(row.name || ""),
@@ -1253,15 +1266,6 @@ function finiteNonNegative(
   return value;
 }
 
-function realBusinessDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year
-    && date.getUTCMonth() === month - 1
-    && date.getUTCDate() === day;
-}
-
 function validClockTime(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const match = /^(\d{2}):(\d{2})$/.exec(value);
@@ -1652,8 +1656,15 @@ export function mergeReconciledDailyCastInputs(
     DAILY_CAST_ALWAYS_PRESERVED_INPUT_KEYS.forEach((key) => {
       merged[key] = selected!.previous[key];
     });
+    // 同名の別人へ照合し直した場合は、前の人の個別時給を引き継がない。
+    const keepTrialRate = next.kind === "trial" && selected.previous.trialRateCorrected === true
+      && Boolean(next.masterId) && next.masterId === selected.previous.masterId;
+    if (keepTrialRate) {
+      merged.hourlyRate = selected.previous.hourlyRate;
+      merged.trialRateCorrected = true;
+    }
     const originalTrialDailyPayment = floorYen(asNumber(selected.previous.hourlyRate) * asNumber(selected.previous.hours));
-    if (options.preserveRecordedDailyPayments || selected.previous.kind !== "trial"
+    if (keepTrialRate || options.preserveRecordedDailyPayments || selected.previous.kind !== "trial"
       || selected.previous.dailyPayment !== originalTrialDailyPayment) {
       merged.dailyPayment = selected.previous.dailyPayment;
     }
@@ -2355,12 +2366,17 @@ export function calculateCastRewards(
     const trialOnly = rows.every((row) => row.kind === "trial") && !convertedMember;
     const sum = (key: keyof DailyCast) => rows.reduce((total, row) => total + asNumber(row[key]), 0);
     const monthlyRate = rateForMonth(member?.hourlyRates || {}, month);
-    const hourlySources = entries.map(({ businessDate, row }) => ({
-      businessDate, hours: row.hours,
-      hourlyRate: (row.kind === "trial"
-        ? castTrialRateOverrideForMonth(castById.get(row.masterId), month)
-        : row.kind === "regular" ? monthlyRate : 0) || row.hourlyRate,
-    }));
+    const hourlySources = entries.map(({ businessDate, row }) => {
+      let hourlyRate = row.hourlyRate;
+      if (row.kind === "regular") hourlyRate = monthlyRate || hourlyRate;
+      if (row.kind === "trial" && row.trialRateCorrected !== true) {
+        const trial = castById.get(row.masterId);
+        // 再体入日の時給は日次に保存される。旧月度設定を別の体入日に波及させない。
+        const repeat = trial?.trialDate !== businessDate && hasTrialDay(trial, businessDate);
+        if (!repeat) hourlyRate = castTrialRateOverrideForMonth(trial, month) || hourlyRate;
+      }
+      return { businessDate, hours: row.hours, hourlyRate };
+    });
     const hourlyByDay = calculateDailyHourlyPay(hourlySources);
     const appliedHourlyRates = [...new Set(hourlySources.map((source) => source.hourlyRate))].sort((a, b) => a - b);
     const hourlyPay = hourlyByDay.reduce((total, day) => total + day.amount, 0);

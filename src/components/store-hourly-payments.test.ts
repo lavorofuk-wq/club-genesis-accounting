@@ -9,6 +9,32 @@ import { DailyPreview, StoreWork } from "./store-work";
 const draft = vi.hoisted(() => ({
   values: {} as Record<string, unknown>,
   buttons: [] as Array<{ label: string; click: () => void }>,
+  registrations: [] as Array<Parameters<typeof import("./trial-registration").TrialRegistration>[0]>,
+  money: [] as Array<Parameters<typeof import("./ui").MoneyInput>[0]>,
+  effects: [] as Array<() => void>,
+  json: undefined as undefined | ((event: { currentTarget: { files: { text: () => Promise<string> }[]; value: string } }) => Promise<void>),
+}));
+
+vi.mock("react", async (importOriginal) => ({
+  ...await importOriginal<typeof import("react")>(),
+  useEffect(callback: () => void) { draft.effects.push(callback); },
+}));
+
+vi.mock("./trial-registration", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./trial-registration")>();
+  const react = await import("react");
+  return {
+    TrialRegistration(props: Parameters<typeof actual.TrialRegistration>[0]) {
+      draft.registrations.push(props);
+      return react.createElement(actual.TrialRegistration, props);
+    },
+  };
+});
+
+// このテストの取込対象は検証済みPOSデータ。JSON検証自体はドメインのテストで扱う。
+vi.mock("@/domain/gms", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/domain/gms")>(),
+  parsePosClosingV3: async (parsed: PosClosingV3) => parsed,
 }));
 
 // 店舗画面の実イベントをSSR間で再描画する。Firebaseへの通信・書込みは行わない。
@@ -27,7 +53,8 @@ vi.mock("./ui", async (importOriginal) => {
   const react = await import("react");
   const collect = (value: import("react").ReactNode) => {
     if (Array.isArray(value)) { value.forEach(collect); return; }
-    if (!react.isValidElement<{ children?: import("react").ReactNode; onClick?: () => void }>(value)) return;
+    if (!react.isValidElement<{ children?: import("react").ReactNode; onClick?: () => void; type?: string; onChange?: typeof draft.json }>(value)) return;
+    if (value.type === "input" && value.props.type === "file") draft.json = value.props.onChange;
     if (value.type === "button" && value.props.onClick && typeof value.props.children === "string") {
       draft.buttons.push({ label: value.props.children, click: value.props.onClick });
     }
@@ -35,6 +62,10 @@ vi.mock("./ui", async (importOriginal) => {
   };
   return {
     ...actual,
+    MoneyInput(props: Parameters<typeof actual.MoneyInput>[0]) {
+      draft.money.push(props);
+      return react.createElement(actual.MoneyInput, props);
+    },
     Card(props: Parameters<typeof actual.Card>[0]) {
       collect(props.children);
       return react.createElement(actual.Card, props);
@@ -94,10 +125,14 @@ function workflow(values: Record<string, unknown>, source?: DailyClosing) {
   return prefix;
 }
 
-function render(source = data) {
+function render(source = data, busy = false) {
   draft.buttons = [];
+  draft.effects = [];
+  draft.registrations = [];
+  draft.money = [];
+  draft.json = undefined;
   const run = vi.fn(async () => true);
-  const markup = renderToStaticMarkup(createElement(StoreWork, { data: source, user, busy: false, run }));
+  const markup = renderToStaticMarkup(createElement(StoreWork, { data: source, user, busy, run }));
   expect(run).not.toHaveBeenCalled();
   return markup;
 }
@@ -114,6 +149,145 @@ function trialPos(): PosClosingV3 {
 }
 
 beforeEach(() => { draft.values = {}; draft.buttons = []; });
+
+describe("営業日作成からの体入登録と再照合", () => {
+  const repeatData = {
+    ...data,
+    casts: [{ ...data.casts[0], trialDate: "2026-09-01", trialDailyRates: { [businessDate]: 2500 } }],
+    staff: [{ ...data.staff[0], trialDate: "2026-09-01", trialDailyRates: { [businessDate]: 1703 } }],
+  };
+  const castResult = { sourceId: trialCast.posCastId, id: trialCast.masterId, name: trialCast.name, rate: 2500 };
+  const staffResult = { id: staff.staffId, name: staff.name, rate: 1703, startTime: "20:00", endTime: "00:15" };
+  const flush = () => draft.effects.forEach((callback) => callback());
+  async function importClosing(source: PosClosingV3) {
+    expect(draft.json).toBeDefined();
+    await draft.json!({ currentTarget: { files: [{ text: async () => JSON.stringify(source) }], value: "test.json" } });
+  }
+
+  it("再体入日のJSON取込で1人だけ一致する場合は当日の時給で自動照合する", async () => {
+    const prefix = workflow({});
+    render(repeatData);
+    await importClosing(trialPos());
+    expect(draft.values[`${prefix}.mapping`]).toEqual({ [trialCast.posCastId]: trialCast.masterId });
+    expect(render(repeatData)).not.toContain("体入キャスト登録");
+    click("照合を確定して店舗データ作成へ");
+    expect(draft.values[`${prefix}.castRows`]).toMatchObject([{ hourlyRate: 2500, dailyPayment: 10625 }]);
+  });
+
+  it("同日同名のPOS行を勝手に同じ人に割り当てず、重複した照合では確定しない", async () => {
+    const prefix = workflow({});
+    const source = trialPos();
+    source.castWork.push({ ...source.castWork[0], castId: "second" });
+    render(repeatData);
+    await importClosing(source);
+    expect(draft.values[`${prefix}.mapping`]).toEqual({});
+    expect(render(repeatData)).toContain("POS ID: second");
+    expect(draft.registrations[0].targets).toHaveLength(2);
+    workflow({ mapping: { [trialCast.posCastId]: trialCast.masterId, second: trialCast.masterId } });
+    expect(render(repeatData)).toContain("同じ体入キャストを複数のPOS行に割り当てることはできません");
+    click("照合を確定して店舗データ作成へ");
+    expect(draft.values[`${prefix}.stage`]).toBe("json");
+  });
+
+  it("本人を特定できない同日同名のマスタが2件なら選択を待つ", async () => {
+    const prefix = workflow({});
+    const source = { ...repeatData, casts: [...repeatData.casts, { ...repeatData.casts[0], id: "other-cast" }] };
+    render(source);
+    await importClosing(trialPos());
+    expect(draft.values[`${prefix}.mapping`]).toEqual({});
+    expect(render(source)).toContain("ID: other-cast");
+  });
+
+  it("登録成功後に最新版の1人だけを照合し、在籍・派遣・入力済みの特別原価を維持する", () => {
+    const source = trialPos();
+    source.castWork.push({ ...source.castWork[0], castId: "regular", castType: "regular", isTrial: false },
+      { ...source.castWork[0], castId: "dispatch", castType: "trial" });
+    const prefix = workflow({ pos: source, mapping: { regular: "registered", dispatch: "dispatch" }, specialCosts: { bottle: 5432 } });
+    const before = { ...data, casts: [] };
+    const markup = render(before);
+    expect(markup.indexOf("体入キャスト登録")).toBeGreaterThan(markup.indexOf("キャストデータ照合"));
+    expect(draft.registrations[0]).toMatchObject({ kind: "cast", businessDate, targets: [{ id: trialCast.posCastId, name: trialCast.name }] });
+    draft.registrations[0].onRegistered(castResult);
+    render(before, true); flush();
+    expect(draft.values[`${prefix}.mapping`]).toEqual({ regular: "registered", dispatch: "dispatch" });
+    render(repeatData); flush();
+    expect(draft.values[`${prefix}.mapping`]).toEqual({ regular: "registered", dispatch: "dispatch", [trialCast.posCastId]: trialCast.masterId });
+    expect(draft.values[`${prefix}.specialCosts`]).toEqual({ bottle: 5432 });
+    expect(render(repeatData)).not.toContain("体入キャスト登録");
+  });
+
+  it("登録中に別のPOS行・営業日へ変わった場合は結果を誤転記しない", () => {
+    const prefix = workflow({ pos: trialPos() });
+    render({ ...data, casts: [] });
+    draft.registrations[0].onRegistered(castResult);
+    workflow({ pos: { ...trialPos(), businessDate: "2026-09-01", submissionId: "other" } });
+    render(repeatData); flush();
+    expect(draft.values[`${prefix}.mapping`]).toEqual({});
+    expect(draft.values[`${prefix}.pendingTrial`]).toBeNull();
+  });
+
+  it("勤務時間を指定して再体入スタッフを1件だけ追加し、別の入力と日払いを維持する", () => {
+    const other = { ...staff, name: "在籍者", staffId: "other-staff", kind: "regular" };
+    const prefix = workflow({ pos, stage: "details", staffWork: [other], staffStart: "21:00", staffId: other.staffId });
+    const markup = render({ ...data, staff: [] });
+    expect(markup.indexOf("体入スタッフ登録")).toBeGreaterThan(markup.indexOf("スタッフ勤務・日払い"));
+    expect(markup.indexOf("体入スタッフ登録")).toBeLessThan(markup.indexOf("社員日払い"));
+    draft.registrations[0].onRegistered(staffResult);
+    render(repeatData); flush();
+    expect(draft.values[`${prefix}.staffWork`]).toEqual([other, { ...staff, hourlyRate: 1703, dailyPayment: 7237 }]);
+    expect(draft.values[`${prefix}.staffStart`]).toBe("21:00");
+    expect(draft.values[`${prefix}.staffId`]).toBe("other-staff");
+    render(repeatData);
+    draft.registrations[0].onRegistered({ ...staffResult, endTime: "01:00" });
+    render(repeatData); flush();
+    expect(draft.values[`${prefix}.staffWork`]).toEqual([other, { ...staff, hourlyRate: 1703, dailyPayment: 7237 }]);
+  });
+
+  it("社員は登録結果が同じID・名前でもスタッフ勤務へ入れない", () => {
+    const prefix = workflow({ pos, stage: "details" });
+    render({ ...data, staff: [] });
+    draft.registrations[0].onRegistered(staffResult);
+    render({ ...repeatData, staff: [{ ...repeatData.staff[0], employmentType: "employee" }] }); flush();
+    expect(draft.values[`${prefix}.staffWork`]).toEqual([]);
+  });
+
+  it("送信前に体入時給を直しても支払実績は変えず、再照合や勤務変更を経ても手入力値を保持する", () => {
+    const prefix = workflow({ stage: "details", pos: trialPos(), mapping: { [trialCast.posCastId]: trialCast.masterId },
+      castRows: [trialCast], castRowsSourcePos: trialPos(), staffWork: [staff], staffId: staff.staffId, staffEnd: "01:15" });
+    render();
+    draft.money.find((field) => field.value === trialCast.hourlyRate)!.onChange(2200);
+    draft.money.find((field) => field.value === staff.hourlyRate)!.onChange(1800);
+    expect(draft.values[`${prefix}.castRows`]).toMatchObject([{ hourlyRate: 2200, trialRateCorrected: true, dailyPayment: trialCast.dailyPayment }]);
+    expect(draft.values[`${prefix}.staffWork`]).toMatchObject([{ hourlyRate: 1800, dailyPayment: staff.dailyPayment }]);
+    render();
+    const payment = draft.money.find((field) => field.value === staff.dailyPayment)!;
+    expect(payment.disabled).toBe(false);
+    payment.onChange(7000);
+    render(); click("追加");
+    expect(draft.values[`${prefix}.staffWork`]).toMatchObject([{ hourlyRate: 1800, hours: 5.25, dailyPayment: 7000 }]);
+    click("入力を保持してキャスト照合へ戻る");
+    render(); click("照合を確定して店舗データ作成へ");
+    expect(draft.values[`${prefix}.castRows`]).toMatchObject([{ hourlyRate: 2200, trialRateCorrected: true, dailyPayment: trialCast.dailyPayment }]);
+  });
+
+  it("差戻し時に修正した体入時給・日払いを保持し、0円時給では現金照合へ進めない", () => {
+    const original = closing({ posSnapshot: trialPos(), casts: [trialCast] });
+    const prefix = workflow({}, original);
+    render();
+    draft.money.find((field) => field.value === trialCast.hourlyRate)!.onChange(0);
+    render(); click("店舗データを確認して現金照合へ");
+    expect(draft.values[`${prefix}.stage`]).toBe("details");
+    draft.money.find((field) => field.value === 0 && field.min === 1)!.onChange(2500);
+    draft.money.find((field) => field.value === staff.hourlyRate)!.onChange(1650);
+    draft.money.find((field) => field.value === staff.dailyPayment)!.onChange(7012);
+    render(); click("店舗データを確認して現金照合へ");
+    expect(draft.values[`${prefix}.stage`]).toBe("cash");
+    expect(draft.values[`${prefix}.castRows`]).toMatchObject([{ hourlyRate: 2500, trialRateCorrected: true, dailyPayment: trialCast.dailyPayment }]);
+    expect(draft.values[`${prefix}.staffWork`]).toMatchObject([{ hourlyRate: 1650, dailyPayment: 7012 }]);
+    expect(original.staffWork).toEqual([staff]);
+    expect(original.casts).toEqual([trialCast]);
+  });
+});
 
 describe("社員の日払い入力", () => {
   it("社員は勤務の選択肢に含めず、金額だけで追加して現金から一度だけ引く", () => {

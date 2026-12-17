@@ -5,12 +5,14 @@ import type { User } from "firebase/auth";
 import { castHasApprovedRegularWork, castHasApprovedWork, castIntroducerForDisplay, castIntroducerOverrideForMonth, castSharedIntroducerMemberForMonth, castStatusForMonth, castTrialRateForMonth } from "@/domain/cast-monthly";
 import type { CastRecord, DriverRecord, IntroducerFeeType, IntroducerRecord, LiquorRecord, StaffRecord, WorkspaceData } from "@/domain/gms";
 import { dayAfterIsoDate, rateForMonth } from "@/domain/gms";
+import { latestTrialDate, trialDates } from "@/domain/trial-days";
+import { trialHistory, type TrialPerson } from "./trial-history";
 import { monthlyRatesForSave } from "@/domain/master-pay-validation";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import { STAFF_MONTHLY_RATES_START_MONTH, staffMonthlyRateForMonth, staffMonthlyRates, staffMonthlyRatesStartMonth } from "@/domain/staff-rates";
 import {
   cancelCastConversion, convertTrialCast, convertTrialStaff, deleteCast, deleteDriver, deleteIntroducer, deleteLiquor, deleteStaff,
-  departCast, departStaff, restoreCast, restoreStaff, saveCashFloat, saveCast, saveDriver, saveIntroducer, saveLiquor, saveStaff
+  departCast, departStaff, restoreCast, restoreStaff, saveCashFloat, saveCast, saveDriver, saveIntroducer, saveLiquor, saveStaff, updateTrialDay
 } from "@/lib/firebase/repository";
 import { Card, Field, Modal, MoneyInput, StatusPill, Table, currentMonth, today, yen } from "./ui";
 import { useRecoverableState } from "./update-drafts";
@@ -68,6 +70,26 @@ export function CommonForms(props: Props) {
   if (props.section === "introducers") return <IntroducerManager {...props} />;
   if (props.section === "liquor") return <LiquorManager {...props} />;
   return <CashSetting {...props} />;
+}
+
+function TrialCells({ person, data, user, busy, run }: Pick<Props, "data" | "user" | "busy" | "run"> & { person: TrialPerson }) {
+  const days = trialHistory(person, data.closings);
+  const converted = "legalName" in person ? person.convertedToCastId : person.convertedToStaffId;
+  return <>
+    <td>{days.map(({ date, rate }) => <div className="trial-day-line" key={date}>{rate > 0 ? yen.format(rate) : "—"}</div>)}</td>
+    <td>{days.map(({ date, used }) => {
+      const locked = data.monthStates?.some((item) => item.month === date.slice(0, 7) && item.status !== "open");
+      return <div className="trial-day-line" key={date}>
+        <time dateTime={date}>{date}</time>
+        {date !== person.trialDate && !converted && !used && !locked &&
+          <button type="button" className="button mini secondary" disabled={busy} aria-label={`${person.name} ${date} の再体入を取消`} onClick={() => {
+            if (window.confirm(`${person.name} の ${date} の再体入登録のみを取り消しますか？`)) {
+              void run(() => updateTrialDay("legalName" in person ? "cast" : "staff", person, date, null, "remove", user), `${date} の再体入登録を取り消しました。`);
+            }
+          }}>再体入取消</button>}
+      </div>;
+    })}</td>
+  </>;
 }
 
 function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
@@ -130,7 +152,8 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
       trialHourlyRate: row.status === "trial" ? castTrialRateForMonth(row, month) : row.trialHourlyRate,
     };
     const currentDate = today();
-    setEditing(converting ? { ...value, status: "active", hiredAt: row.trialDate && row.trialDate > currentDate ? row.trialDate : currentDate, hourlyRates: {} } : value);
+    const lastDate = latestTrialDate(row);
+    setEditing(converting ? { ...value, status: "active", hiredAt: lastDate && lastDate > currentDate ? lastDate : currentDate, hourlyRates: {} } : value);
   };
 
   const cancelEntry = async (row: CastRecord, trialMonth: string) => {
@@ -153,7 +176,7 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
     <Card title={`${tabs[tab]}データ`} description={`${month}月度のキャスト・時給・紹介者を管理します。`} action={tab !== "departed" ? <button className="button" disabled={busy} onClick={() => begin()}>新規登録</button> : null}>
       <Table headers={["キャスト名", "本名", tab === "trial" ? "体入時給" : "月度時給", tab === "trial" ? "体入日" : tab === "departed" ? "退店日" : "採用日", "紹介者", "備考", "操作"]}>
         {rows[tab].map((row) => {
-          const rowRate = tab === "trial" ? castTrialRateForMonth(row, month) : rateForMonth(row.hourlyRates, month);
+          const rowRate = tab === "trial" ? 0 : rateForMonth(row.hourlyRates, month);
           const terms = castIntroducerForDisplay(row, month, data);
           const canRegisterDeparture = row.status === "active";
           const hasApprovedWork = canRegisterDeparture && castHasApprovedWork(data.closings, knownCasts, month, row.id);
@@ -166,8 +189,9 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
           const trialMonth = entryTrial?.trialDate && isValidIsoDate(entryTrial.trialDate) ? entryTrial.trialDate.slice(0, 7) : undefined;
           const cancelReason = hasEntryConversion ? castEntryCancellationReason(row, trialMonth, data) : "";
           return <tr key={row.id}>
-            <td><strong>{row.name}</strong></td><td>{row.legalName || "—"}</td><td>{rowRate > 0 ? yen.format(rowRate) : "—"}</td>
-            <td>{tab === "trial" ? row.trialDate : tab === "departed" ? row.departedAt : row.hiredAt}</td>
+            <td><strong>{row.name}</strong></td><td>{row.legalName || "—"}</td>
+            {tab === "trial" ? <TrialCells person={row} data={data} user={user} busy={busy} run={run} />
+              : <><td>{rowRate > 0 ? yen.format(rowRate) : "—"}</td><td>{tab === "departed" ? row.departedAt : row.hiredAt}</td></>}
             <td>{terms?.name || "—"}</td><td className="wrap-cell">{row.note || "—"}</td>
             <td><div className="row-actions">
               <button className="button secondary mini" disabled={busy} onClick={() => begin(row)}>編集</button>
@@ -224,8 +248,9 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
       {!introducerOnly && <>
       <div className="grid two"><Field label="キャスト名"><input className="input" required value={editing.name || ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field><Field label="本名"><input className="input" required value={editing.legalName || ""} onChange={(e) => setEditing({ ...editing, legalName: e.target.value })} /></Field></div>
       {editing.status === "trial"
-        ? <div className="grid two"><Field label="体入日"><input className="input" type="date" required value={editing.trialDate || ""} onChange={(e) => setEditing({ ...editing, trialDate: e.target.value })} /></Field><Field label={`${editMonth}月度の体入時給`}><MoneyInput min={1} value={editing.trialHourlyRate || 0} onChange={(value) => setEditing({ ...editing, trialHourlyRate: value })} /></Field></div>
-        : <div className="grid two"><Field label="採用日"><input className="input" type="date" required min={sourceTrialId ? editing.trialDate : undefined} value={editing.hiredAt || ""} onChange={(e) => setEditing({ ...editing, hiredAt: e.target.value })} /></Field><Field label={`${editMonth}月度の時給`}><MoneyInput min={1} value={rate} onChange={setRate} /></Field></div>}
+        ? <div className="grid two"><Field label="体入日"><input className="input" type="date" required readOnly={Boolean(editing.convertedToCastId) || trialDates(editing).length > 1} value={editing.trialDate || ""} onChange={(e) => setEditing({ ...editing, trialDate: e.target.value })} /></Field>
+          <Field label={editing.id ? "初回の登録時給" : "体入時給"} hint={editing.id ? "時給の訂正は営業日データ作成から行ってください。送信後は差戻し・取り下げが必要です。" : undefined}><MoneyInput disabled={Boolean(editing.id)} min={1} value={editing.trialHourlyRate || 0} onChange={(value) => setEditing({ ...editing, trialHourlyRate: value })} /></Field></div>
+        : <div className="grid two"><Field label="採用日"><input className="input" type="date" required min={sourceTrialId ? latestTrialDate(editing) : undefined} value={editing.hiredAt || ""} onChange={(e) => setEditing({ ...editing, hiredAt: e.target.value })} /></Field><Field label={`${editMonth}月度の時給`}><MoneyInput min={1} value={rate} onChange={setRate} /></Field></div>}
       </>}
       {sharedIntroducer ? <Field label={`${month}月度の紹介者`} hint={sharedIntroducer.deletedAt ? "同月に入店した在籍記録と共有しています。" : "同月の在籍記録と共有しています。変更は一覧の「紹介者変更」から行えます。"}>
         <output>{castIntroducerForDisplay(sharedIntroducer, month, data)?.name || "—"}</output>
@@ -312,7 +337,7 @@ function HourlyStaffManager({ data, user, busy, run, onDirtyChange }: Props) {
   useCommonDirty(onDirtyChange, Boolean(editing));
   const rows = data.staff.filter((row) => row.status === tab);
   const sourceTrial = sourceTrialId ? data.staff.find((row) => row.id === sourceTrialId) : undefined;
-  const minimumHireDate = dayAfterIsoDate(sourceTrial?.trialDate);
+  const minimumHireDate = dayAfterIsoDate(latestTrialDate(sourceTrial));
   const minimumPayMonth = staffMonthlyRatesStartMonth(editing || undefined);
   const begin = (status: StaffRecord["status"], row?: StaffRecord) => {
     const selectedMonth = [defaultMonth, staffMonthlyRatesStartMonth(row)].sort().at(-1)!;
@@ -324,11 +349,13 @@ function HourlyStaffManager({ data, user, busy, run, onDirtyChange }: Props) {
   return <div className="grid"><div className="tabs">{(["active", "trial", "departed"] as const).map((value) => <button key={value} className={tab === value ? "active" : ""} onClick={() => setTab(value)}>{value === "active" ? "在籍スタッフ" : value === "trial" ? "体入スタッフ" : "退店スタッフ"}<b>{data.staff.filter((row) => row.status === value).length}</b></button>)}</div>
     <Card title="スタッフデータ" description="2026年9月以降の在籍時給は月度ごとに設定し、未設定月は直前の設定を引き継ぎます。" action={tab !== "departed" ? <button className="button" disabled={busy} onClick={() => begin(tab)}>新規登録</button> : null}>
       <Table headers={["名前", tab === "trial" ? "体入時給" : "当月時給", "日付", "備考", "操作"]}>{rows.map((row) => <tr key={row.id}>
-        <td><strong>{row.name}</strong></td><td>{yen.format(row.status === "trial" ? row.trialHourlyRate || 0 : staffMonthlyRateForMonth(row, currentMonth()))}</td>
-        <td>{row.status === "trial" ? row.trialDate : row.status === "departed" ? row.departedAt : row.hiredAt}</td><td>{row.note || "—"}</td><td><div className="row-actions">
+        <td><strong>{row.name}</strong></td>
+        {row.status === "trial" ? <TrialCells person={row} data={data} user={user} busy={busy} run={run} />
+          : <><td>{yen.format(staffMonthlyRateForMonth(row, currentMonth()))}</td><td>{row.status === "departed" ? row.departedAt : row.hiredAt}</td></>}
+        <td>{row.note || "—"}</td><td><div className="row-actions">
           <button className="button secondary mini" disabled={busy} onClick={() => begin(row.status, row)}>編集</button>
           {row.status === "trial" && (row.convertedToStaffId ? <StatusPill tone="good">入店済み</StatusPill> : <button className="button secondary mini" disabled={busy} onClick={() => {
-            const firstHireDate = dayAfterIsoDate(row.trialDate);
+            const firstHireDate = dayAfterIsoDate(latestTrialDate(row));
             const hiredAt = firstHireDate && today() < firstHireDate ? firstHireDate : today();
             begin("active"); setSourceTrialId(row.id); setMonth([defaultMonth, hiredAt.slice(0, 7)].sort().at(-1)!);
             setEditing({ ...row, status: "active", hiredAt, hourlyRates: {}, hourlyRate: 0 });
@@ -355,7 +382,7 @@ function HourlyStaffManager({ data, user, busy, run, onDirtyChange }: Props) {
       if (saved) setEditing(null);
     }}>
       <Field label="名前"><input className="input" required value={editing.name || ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field>
-      <div className="grid two"><Field label={editing.status === "trial" ? "体入日" : "採用日"}><input className="input" type="date" required min={sourceTrialId ? minimumHireDate : undefined} value={(editing.status === "trial" ? editing.trialDate : editing.hiredAt) || ""} onChange={(e) => {
+      <div className="grid two"><Field label={editing.status === "trial" ? "体入日" : "採用日"}><input className="input" type="date" required readOnly={editing.status === "trial" && (Boolean(editing.convertedToStaffId) || trialDates(editing).length > 1)} min={sourceTrialId ? minimumHireDate : undefined} value={(editing.status === "trial" ? editing.trialDate : editing.hiredAt) || ""} onChange={(e) => {
         if (editing.status === "trial") setEditing({ ...editing, trialDate: e.target.value });
         else {
           setEditing({ ...editing, hiredAt: e.target.value });
@@ -363,7 +390,7 @@ function HourlyStaffManager({ data, user, busy, run, onDirtyChange }: Props) {
           if (month < nextMinimum) setMonth(nextMinimum);
         }
       }} />{sourceTrialId && <small>採用日は体入日の翌日以降を指定してください。</small>}</Field>
-        {editing.status === "trial" ? <Field label="体入時給"><MoneyInput min={1} value={editing.trialHourlyRate || 0} onChange={(value) => setEditing({ ...editing, trialHourlyRate: value })} /></Field>
+        {editing.status === "trial" ? <Field label={editing.id ? "初回の登録時給" : "体入時給"} hint={editing.id ? "時給の訂正は営業日データ作成から行ってください。送信後は差戻し・取り下げが必要です。" : undefined}><MoneyInput disabled={Boolean(editing.id)} min={1} value={editing.trialHourlyRate || 0} onChange={(value) => setEditing({ ...editing, trialHourlyRate: value })} /></Field>
           : <Field label="時給の対象月"><input className="input" type="month" required min={minimumPayMonth} value={month} onChange={(e) => { setMonth(e.target.value); setRate(staffMonthlyRateForMonth(editing, e.target.value)); }} /></Field>}
       </div>
       {editing.status !== "trial" && <Field label={`${month} 月度時給`} hint="保存すると表示中の対象月・時給を登録します。未確定月は対象月の全勤務へ反映し、確定済み月と保存済みの日払い・現金照合は変更しません。"><MoneyInput min={1} value={rate} onChange={setRate} /></Field>}

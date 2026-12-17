@@ -155,13 +155,14 @@ describe("スタッフ月度時給の共通フォーム", () => {
       hourlyRate: 1500, hourlyRates: { "2026-09": 1500 } }), user);
   });
 
-  it("体入編集には月度時給を表示せず体入時給を保存する", async () => {
+  it("共通の体入編集では月度時給を表示せず、初回の時給を変更不可にして保存する", async () => {
     const trial: StaffRecord = { ...member, status: "trial", hiredAt: undefined, trialDate: "2026-09-15", trialHourlyRate: 1203 };
     draft.values["common.staff.tab"] = "trial";
     render([trial]); click("編集"); render([trial]);
     expect(draft.fields.some((row) => row.label === "時給の対象月")).toBe(false);
-    field("体入時給").onChange(1301); render([trial]); await submit();
-    expect(saveStaff).toHaveBeenCalledWith(expect.objectContaining({ status: "trial", trialHourlyRate: 1301 }), user);
+    expect(field("初回の登録時給")).toMatchObject({ value: 1203, disabled: true });
+    await submit();
+    expect(saveStaff).toHaveBeenCalledWith(expect.objectContaining({ status: "trial", trialHourlyRate: 1203 }), user);
   });
 
   it("未保存の対象月・単価・元リビジョンを復元する", () => {

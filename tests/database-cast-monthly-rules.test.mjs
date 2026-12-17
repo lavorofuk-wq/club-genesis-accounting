@@ -28,10 +28,10 @@ function evaluate(rule, before, after, path, { role = "op", uid = "user", key = 
   if (typeof rule === "boolean") return rule;
   const root = { [workspace]: before, users: { [uid]: { role } } };
   const expression = rule.replaceAll(".matches(", ".match(").replaceAll(".beginsWith(", ".startsWith(");
-  const run = new Function("root", "data", "newData", "auth", "now", "$workspace", "$id", "$month", `return Boolean(${expression});`);
+  const run = new Function("root", "data", "newData", "auth", "now", "$workspace", "$id", "$month", "$date", `return Boolean(${expression});`);
   const keys = [workspace, ...path];
   return run(new Snapshot(root), new Snapshot(root, keys), new Snapshot({ [workspace]: after }, keys),
-    { uid }, now, workspace, path[1], key);
+    { uid }, now, workspace, path[1], key, key);
 }
 
 const lock = { owner: "user", token: "departure-token", month, expiresAt: now + 60000 };
@@ -99,7 +99,7 @@ test("退店ロックは対象営業月の承認だけを一時停止する", ()
 const trial = { ...active, status: "trial", trialDate: "2026-11-02", trialHourlyRate: 1500, hourlyRates: undefined };
 const conversionLock = { owner: "user", token: "conversion-token", operationId: "conversion", expiresAt: now + 1000 };
 
-test("月度体入時給は有効月と正の整数を要求し、入店変換中は変更しない", () => {
+test("月度体入時給は初回登録だけ有効月と正の整数を許可し、以後は変更しない", () => {
   const rates = rules.casts.$id.trialHourlyRates;
   const previous = castTree({ ...trial, trialHourlyRates: { [month]: 1500 } });
   const path = [...castPath, "trialHourlyRates"];
@@ -108,13 +108,73 @@ test("月度体入時給は有効月と正の整数を要求し、入店変換�
   for (const [key, value, allowed] of [[month, 1800, true], ["2026-00", 1800, false], [month, 0, false],
     [month, 1800.5, false], [month, Number.MAX_SAFE_INTEGER + 1, false]]) {
     const after = castTree({ ...trial, trialHourlyRates: { [key]: value } });
-    assert.equal(evaluate(rates.$month[".validate"], previous, after, [...path, key], { key }), allowed);
+    assert.equal(evaluate(rates.$month[".validate"], {}, after, [...path, key], { key }), allowed);
+    assert.equal(evaluate(rates.$month[".validate"], previous, after, [...path, key], { key }), false);
   }
   const lockTree = castTree({ ...previous.casts[castId], conversionLock });
   const changed = castTree({ ...trial, trialHourlyRates: { [month]: 1800 } });
   assert.equal(evaluate(rates.$month[".validate"], lockTree, previous, [...path, month]), true);
   assert.equal(evaluate(rates.$month[".validate"], lockTree, changed, [...path, month]), false);
   assert.equal(evaluate(rules.casts.$id[".validate"], previous, castTree({ ...trial, updatedAt: "after", previousUpdatedAt: trial.updatedAt }), castPath), false);
+});
+
+for (const collection of ["casts", "staff"]) {
+  const rule = rules[collection].$id;
+  const master = { name: "本人", legalName: "本名", trialDate: "2026-11-02", status: "trial", trialHourlyRate: 1600, createdAt: "created", updatedAt: "before" };
+  const path = [collection, "person"];
+  const tree = (record, extra) => ({ [collection]: { person: record }, ...extra });
+  const date = "2026-11-05";
+  const next = { ...master, trialMonthKey: month, trialDailyRates: { [date]: 2000 }, updatedAt: "after", previousUpdatedAt: "before" };
+  test(collection + " 初日を保持し、店舗・OPのみ同月の後続日へ追加できる", () => {
+    const additions = (before, after, role, key = date) => evaluate(rule.trialDailyRates.$date[".validate"],
+      before, after, [...path, "trialDailyRates", key], { key, role });
+    assert.equal(evaluate(rule[".validate"], tree(master), tree(next), path), true);
+    assert.equal(evaluate(rule[".validate"], tree(master), tree({ ...next, trialHourlyRate: 1700 }), path), false);
+    assert.equal(evaluate(rule[".validate"], tree(master), tree({ ...next, trialMonthKey: "2026-10" }), path), false);
+    for (const role of ["shop", "op"]) assert.equal(additions(tree(master), tree(next), role), true);
+    for (const role of ["accounting", "visitor"]) assert.equal(additions(tree(master), tree(next), role), false);
+    assert.equal(additions(tree(master, { accountingMonthStates: { [month]: { status: "closed" } } }), tree(next)), false);
+    for (const key of ["2026-11-01", "2026-11-02", "2026-11-31", "2026-12-02"]) {
+      assert.equal(additions(tree(master), tree({ ...next, trialDailyRates: { [key]: 2000 } }), "op", key), false);
+    }
+    for (const rate of [0, -1, 1.5, "2000"]) {
+      assert.equal(additions(tree(master), tree({ ...next, trialDailyRates: { [date]: rate } })), false);
+    }
+    for (const change of [{ deletedAt: "deleted" }, { conversionLock }, { [collection === "casts" ? "convertedToCastId" : "convertedToStaffId"]: "active" }]) {
+      assert.equal(additions(tree({ ...master, ...change }), tree({ ...next, ...change })), false);
+    }
+    assert.equal(additions(tree(next), tree({ ...next, trialDailyRates: { [date]: 2500 } })), false);
+  });
+  test(collection + " 再体入の全削除・一部削除は対象日の排他ロックと未確定月が必要", () => {
+    const lock = { id: collection + "_person_" + date, operation: "removeTrialDay", month, owner: "user", token: "lock", acquiredAtMs: now, expiresAt: now + 60000 };
+    const pending = { cashManagementLock: lock };
+    const lockRule = rules.cashManagementLock;
+    assert.equal(evaluate(lockRule[".validate"], {}, pending, ["cashManagementLock"]), true);
+    for (const role of ["shop", "accounting", "op"]) {
+      assert.equal(evaluate(lockRule[".write"], {}, pending, ["cashManagementLock"], { role }), true);
+      assert.equal(evaluate(lockRule[".write"], pending, {}, ["cashManagementLock"], { role }), true);
+    }
+    assert.equal(evaluate(lockRule[".write"], pending, pending, ["cashManagementLock"]), false);
+    const removed = { ...next, previousUpdatedAt: "after", updatedAt: "removed", trialDailyRates: undefined };
+    assert.equal(evaluate(rule[".validate"], tree(next), tree(removed), path), false);
+    assert.equal(evaluate(rule[".validate"], tree(next, pending), tree(removed), path), true);
+    assert.equal(evaluate(rule[".validate"], tree(next, { ...pending, accountingMonthStates: { [month]: { status: "closed" } } }), tree(removed), path), false);
+    const two = { ...next, trialDailyRates: { [date]: 2000, "2026-11-10": 2100 } };
+    assert.equal(evaluate(rule[".validate"], tree(two, pending), tree(removed), path), false);
+    const partial = { ...removed, trialDailyRates: { "2026-11-10": 2100 } };
+    assert.equal(evaluate(rule[".validate"], tree(two, pending), tree(partial), path), true);
+    for (const change of [{ owner: "other" }, { id: "other" }, { operation: "submit" }, { expiresAt: now }, { month: "2026-12" }]) {
+      assert.equal(evaluate(rule[".validate"], tree(two, { cashManagementLock: { ...lock, ...change } }), tree(partial), path), false);
+    }
+  });
+}
+
+test("日次の時給訂正は体入キャストの正整数の単価だけに限る", () => {
+  const rule = rules.history.$id.casts.$index.trialRateCorrected[".validate"];
+  for (const [kind, hourlyRate, trialRateCorrected, expected] of [["trial", 2000, true, true], ["regular", 2000, true, false], ["trial", 0, true, false], ["trial", 2000.5, true, false], ["trial", 2000, false, false]]) {
+    const tree = { history: { day: { casts: [{ kind, hourlyRate, trialRateCorrected }] } } };
+    assert.equal(evaluate(rule, {}, tree, ["history", "day", "casts", "0", "trialRateCorrected"]), expected);
+  }
 });
 
 test("月度紹介者は履歴か明示なしを保存でき、変換中・削除処理中は条件を変更しない", () => {

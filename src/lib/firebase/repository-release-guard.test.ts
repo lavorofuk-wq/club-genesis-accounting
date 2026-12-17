@@ -37,6 +37,8 @@ const adjustments: MonthlyAdjustments = {
 const closing = { id: "closing-1", ...expected } as DailyClosing;
 const snapshot = { month } as MonthlyAccountingSnapshot;
 const operations: Record<string, () => Promise<unknown>> = {
+  updateTrialDay: () => repository.updateTrialDay("staff", { id: "staff-1", name: "体入スタッフ", status: "trial",
+    trialDate: date, trialHourlyRate: 1500, note: "", createdAt: updatedAt, updatedAt }, "2026-09-02", 1800, "add", user),
   saveCast: () => repository.saveCast({ name: "キャスト", legalName: "本名", status: "active" }, user),
   convertTrialCast: () => repository.convertTrialCast("cast-1", { hiredAt: date }, user),
   cancelCastConversion: () => repository.cancelCastConversion("cast-1", updatedAt, user),

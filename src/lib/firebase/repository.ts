@@ -12,7 +12,6 @@ import { existingClosingSubmissionMessage } from "@/domain/daily-edit-source";
 import {
   bottleBackAmountFromPosItem,
   compareIntroducerMonthEventEffectiveOrder,
-  floorYen,
   hoursBetweenQuarter,
   invalidTrialBeautyExpensesForRows,
   isUnapprovedClosingStatus,
@@ -65,6 +64,7 @@ import { normalizeDailyEmployeePayments } from "@/domain/employee-payments";
 import { validateAccountingExpenseInputs, validateConsumptionTaxRate } from "@/domain/accounting-expenses";
 import { castAccountingAttendanceSources, castAccountingInputTotals, normalizeCastAccountingInputs } from "@/domain/cast-accounting-inputs";
 import { castHasApprovedRegularWork, castHasApprovedWork, isCastMonth } from "@/domain/cast-monthly";
+import { hasTrialDay, latestTrialDate, trialRateOnDate } from "@/domain/trial-days";
 import { buildCastSalesRankingRoster, normalizeCastSalesRankingRoster } from "@/domain/cast-sales-ranking";
 import type { TransportSettings, TransportMonth } from "@/domain/transport";
 import { isCastTransportAmount, normalizeTransportSettings, normalizeTransportMonth, transportCastDays, transportAttendance, transportUnresolvedLegacyInputs } from "@/domain/transport";
@@ -131,7 +131,7 @@ const DAILY_CLOSING_DELETION_LOCK_TTL_MS = 120_000;
 
 type CashManagementLock = {
   id: string;
-  operation: "submit" | "delete" | "approve" | "cancelCastConversion";
+  operation: "submit" | "delete" | "approve" | "cancelCastConversion" | "removeTrialDay";
   month?: string;
   token: string;
   owner: string;
@@ -660,6 +660,8 @@ function validateDailyClosingForSubmission(value: DailyClosing, before: DailyClo
     const sourceWork = workByPosId.get(row.posCastId);
     require(Boolean(sourceWork) && sourceWork!.castType === row.kind && sourceWork!.castName === row.name, `${row.name}の勤務区分がPOS原本と一致しません。JSONを再取込してください。`);
     require(money(row.hours) && row.hours > 0 && Number.isInteger(row.hours * 4), `${row.name}の勤務時間が15分単位ではありません。`);
+    require(row.trialRateCorrected === undefined || (row.kind === "trial" && row.trialRateCorrected === true
+      && Number.isSafeInteger(row.hourlyRate) && row.hourlyRate > 0), `${row.name}の体入時給の訂正内容が正しくありません。`);
     [row.hourlyRate, row.honShimeiCount, row.banaiShimeiCount, row.dohanCount, row.dohanBack,
       row.honShimeiSales, row.jonaiExtensionSales, row.drinkSales, row.liquorCost, row.beautyAllowance,
       row.dailyPayment, row.advancePayment, row.transportFee].forEach((amount) => require(money(amount), `${row.name}に不正な金額または本数があります。`));
@@ -745,14 +747,8 @@ function validateDailyClosingForSubmission(value: DailyClosing, before: DailyClo
       && hoursBetweenQuarter(row.startTime, row.endTime) === row.hours,
     `${row.name}のスタッフ勤務時間が出退勤時刻と一致しません。勤務を登録し直してください。`);
     if (row.kind === "trial") {
-      const savedPayments = Object.values(before?.staffWork || {})
-        .filter((saved) => saved && saved.staffId === row.staffId && saved.kind === "trial");
-      // 過去に現金で払った金額は、給与の端数処理を変更しても書き換えない。
-      // 許容する旧額はサーバーから取得した同一スタッフの保存値だけに限定する。
-      const preservesPaidAmount = savedPayments.length === 1 && savedPayments[0].dailyPayment === row.dailyPayment;
-      require(Number.isSafeInteger(row.dailyPayment)
-        && (row.dailyPayment === floorYen(row.hourlyRate * row.hours) || preservesPaidAmount),
-      `${row.name}の体入給与は当日の基本給与全額を日払いにしてください。再送時は保存済みの実支払額も維持できます。`);
+      // 時給による給与と実際に渡した日払いは別々に記録し、現金照合には後者を使う。
+      require(Number.isSafeInteger(row.dailyPayment), `${row.name}の体入日払いは1円単位で入力してください。`);
     }
   });
   value.drivers.forEach((row) => {
@@ -1405,12 +1401,112 @@ async function prepareConvertedCastIntroducerMonthPlan(
   return { [`introducerMonthEvents/${month}/${active.id}`]: base };
 }
 
+type TrialPerson = CastRecord | StaffRecord;
+
+// RTDBの保護ルールが日付と確定月を照合するための内部キー。フォームの値は採用しない。
+function trialMonthKey(existing: TrialPerson | null, incoming: Partial<TrialPerson>) {
+  return incoming.status === "trial" && (!existing || (existing as { trialMonthKey?: string }).trialMonthKey)
+    ? (incoming.trialDate ?? existing?.trialDate)?.slice(0, 7) : undefined;
+}
+
+function trialConverted(person: TrialPerson) {
+  return ("convertedToCastId" in person && !!person.convertedToCastId)
+    || ("convertedToStaffId" in person && !!person.convertedToStaffId);
+}
+
+async function assertStoreTrialRegistration(value: Partial<TrialPerson>, date: string) {
+  if (!validDate(date) || value.trialDate !== date || value.status !== "trial" || value.id
+    || value.deletedAt || value.convertedFromTrialId || value.hiredAt || value.departedAt
+    || ("convertedToCastId" in value && value.convertedToCastId)
+    || ("convertedToStaffId" in value && value.convertedToStaffId)) {
+    throw new Error("営業日と同じ日付で新規の体入を登録してください。");
+  }
+  await assertMonthOpen(date.slice(0, 7));
+}
+
+function assertTrialMasterEdit(existing: TrialPerson | null, value: Partial<TrialPerson>) {
+  if (!existing || existing.status !== "trial") return;
+  if (value.trialDate !== undefined && value.trialDate !== existing.trialDate
+    && (trialConverted(existing) || Object.keys(existing.trialDailyRates || {}).length > 0)) {
+    throw new Error("入店済み、または再体入がある場合は初回の体入日を変更できません。");
+  }
+  // 旧マスタは月度設定と元の単価が異なる場合がある。どちらの表示から保存しても原額を保持する。
+  if (value.trialHourlyRate !== undefined && value.trialHourlyRate !== existing.trialHourlyRate
+    && value.trialHourlyRate !== trialRateOnDate(existing, existing.trialDate || "")) {
+    throw new Error("登録済みの体入時給は共通フォームで変更できません。店舗作業で対象日の時給を訂正してください。");
+  }
+}
+
+/** 再体入は本人のマスタに日付単位で追加。日次の送信と取消は同一ロックで直列化する。 */
+export async function updateTrialDay(
+  kind: "cast" | "staff", person: TrialPerson, date: string, rate: number | null,
+  mode: "add" | "remove", user: User,
+) {
+  await requireUser(user, mode === "add" ? ["shop", "op"] : undefined);
+  if (!validDate(date) || !person.id || !/^[A-Za-z0-9_-]+$/.test(person.id)
+    || (kind !== "cast" && kind !== "staff") || (mode !== "add" && mode !== "remove")) {
+    throw new Error("体入データまたは営業日が正しくありません。");
+  }
+  if (mode === "add" ? !Number.isSafeInteger(rate) || rate === null || rate < 1 : rate !== null) {
+    throw new Error("体入時給は1円以上の整数で入力してください。");
+  }
+  const month = date.slice(0, 7);
+  const path = kind === "cast" ? "casts" : "staff";
+  await assertMonthOpen(month);
+  const lock = mode === "remove"
+    ? await acquireCashManagementLock(`${path}_${person.id}_${date}`, "removeTrialDay", user, month)
+    : undefined;
+  try {
+    if (lock) {
+      const recorded = await get(query(rootRef("history"), orderByChild("businessDate"), equalTo(date)));
+      if (asArray<DailyClosing>(recorded.val()).some((day) => day.businessDate === date && (kind === "cast"
+        ? Object.values(day.casts || {}).some((row) => row?.masterId === person.id)
+        : Object.values(day.staffWork || {}).some((row) => row?.staffId === person.id)))) {
+        throw new Error("この体入日は日次データで使用中です。差戻し・取下げ中のデータも確認してください。");
+      }
+      await assertCashManagementLockOwned(lock);
+    }
+    const timestamp = now();
+    await runReadyTransaction(rootRef(`${path}/${person.id}`), (current) => {
+      const existing = current as (TrialPerson & ConversionLockCarrier) | null;
+      if (!existing || existing.status !== "trial" || existing.deletedAt || trialConverted(existing)
+        || ("employmentType" in existing && existing.employmentType === "employee")) {
+        throw new Error("入店済み・削除済み、または対象外の体入データです。最新データを読み込んでください。");
+      }
+      assertConversionUnlocked(existing);
+      assertFresh(existing, person.updatedAt);
+      if (existing.name !== person.name || !existing.trialDate || !validDate(existing.trialDate)
+        || !existing.trialDate.startsWith(`${month}-`) || date <= existing.trialDate) {
+        throw new Error("同じ営業月で、選択した本人の初回体入日より後の営業日を指定してください。");
+      }
+      const rates = { ...existing.trialDailyRates };
+      if (mode === "add") {
+        if (Object.hasOwn(rates, date)) throw new Error("この営業日にはすでに体入登録されています。");
+        rates[date] = rate!;
+      } else {
+        if (!Object.hasOwn(rates, date)) throw new Error("取消対象の再体入日が見つかりません。");
+        delete rates[date];
+      }
+      return clean({
+        ...withoutInternalFields(existing),
+        trialDailyRates: Object.keys(rates).length ? rates : undefined, trialMonthKey: month,
+        ...(kind === "cast" ? { previousUpdatedAt: existing.updatedAt } : {}),
+        updatedAt: nextEventTimestamp(timestamp, existing.updatedAt),
+      });
+    }, { applyLocally: false });
+  } finally {
+    if (lock) await releaseCashManagementLock(lock).catch(() => undefined);
+  }
+}
+
 export async function saveCast(
   value: Partial<CastRecord> & Pick<CastRecord, "name" | "legalName" | "status">,
   user: User,
   month?: string,
+  storeDate?: string,
 ) {
-  await requireUser(user);
+  await requireUser(user, storeDate !== undefined ? ["shop", "op"] : undefined);
+  if (storeDate !== undefined) await assertStoreTrialRegistration(value, storeDate);
   if (month !== undefined && !isCastMonth(month)) throw new Error("キャストデータの対象月が正しくありません。");
   const id = value.id || entityId("cast");
   // 紹介者の再設定月は端末時計ではなくFirebaseサーバー時計で決める。
@@ -1447,8 +1543,9 @@ export async function saveCast(
   }
   const requestedTrialRate = value.trialHourlyRate ?? before?.trialHourlyRate;
   validateCastPaySetting(value.status, hourlyRates, requestedTrialRate, before);
-  const trialHourlyRates = month && value.status === "trial" && requestedTrialRate && requestedTrialRate > 0
-    ? { ...before?.trialHourlyRates, [month]: requestedTrialRate }
+  assertTrialMasterEdit(before, value);
+  const trialHourlyRates = !before && month && value.status === "trial" && requestedTrialRate && requestedTrialRate > 0
+    ? { [month]: requestedTrialRate }
     : before?.trialHourlyRates;
   if (value.status !== "trial" && Object.keys(hourlyRates).some((month) => month < String(value.hiredAt || before?.hiredAt).slice(0, 7))) throw new Error("採用月より前の月度時給は登録できません。");
   const selectsIntroducer = Object.hasOwn(value, "introducerId");
@@ -1484,8 +1581,8 @@ export async function saveCast(
     : selectedId === before?.introducerId ? selectedIntroducer : await loadIntroducer(before?.introducerId);
   const proposed = clean({
     ...withoutInternalFields(before || {}), ...withoutInternalFields(value), id, name, legalName, hourlyRates, introducerId,
-    trialHourlyRate: month && before?.status === "trial" ? before.trialHourlyRate : requestedTrialRate,
-    trialHourlyRates, monthlyIntroducers,
+    trialHourlyRate: before?.status === "trial" ? before.trialHourlyRate : requestedTrialRate,
+    trialHourlyRates, trialDailyRates: before?.trialDailyRates, trialMonthKey: trialMonthKey(before, value), monthlyIntroducers,
     ...advisoryFees,
     note: value.note ?? "",
     createdAt: before?.createdAt || timestamp, updatedAt: timestamp,
@@ -1576,7 +1673,8 @@ export async function convertTrialCast(
   if (!validDate(hiredAt)) throw new Error("採用日が正しくありません。");
   const hiredMonth = hiredAt.slice(0, 7);
   if (month !== undefined && month !== hiredMonth) throw new Error("対象月は採用月にしてください。");
-  if (validDate(initialTrial.trialDate) && hiredAt < initialTrial.trialDate!) throw new Error("採用日は体入日以降にしてください。");
+  const lastTrial = latestTrialDate(initialTrial);
+  if (lastTrial && hiredAt < lastTrial) throw new Error("採用日は最終体入日以降にしてください。");
   validateCastPaySetting("active", incoming.hourlyRates || {}, incoming.trialHourlyRate);
   if (Object.keys(incoming.hourlyRates || {}).some((month) => month < hiredAt.slice(0, 7))) throw new Error("採用月より前の月度時給は登録できません。");
   const casts = asArray<CastRecord>(allSnapshot.val());
@@ -1597,6 +1695,7 @@ export async function convertTrialCast(
     );
     const trial = conversionLock.record;
     if (trial.deletedAt) throw new Error("この体入キャストは削除されています。");
+    if (hiredAt < (latestTrialDate(trial) || "")) throw new Error("採用日は最終体入日以降にしてください。");
     const introducerId = String(Object.hasOwn(incoming, "introducerId") ? incoming.introducerId || "" : trial.introducerId || "").trim() || undefined;
     const introducer = await loadIntroducer(introducerId);
     const advisoryFees = normalizeCastAdvisoryFees({ ...incoming, status: "active" }, trial, introducerId, introducer);
@@ -1606,7 +1705,7 @@ export async function convertTrialCast(
     const proposed = clean({
       ...withoutInternalFields(trial), ...incoming, id: activeId, name, legalName, status: "active",
       hourlyRates: incoming.hourlyRates || {}, introducerId, ...advisoryFees,
-      trialHourlyRates: undefined, monthlyIntroducers,
+      trialHourlyRates: undefined, trialDailyRates: undefined, trialMonthKey: undefined, monthlyIntroducers,
       convertedFromTrialId: trialId, convertedToCastId: undefined, departedAt: undefined,
       createdAt: timestamp, updatedAt: timestamp, previousUpdatedAt: undefined,
     }) as CastRecord;
@@ -1834,8 +1933,9 @@ export async function deleteCast(id: string, expectedUpdatedAt: string, user: Us
   if (existing.status === "active") await releaseClaimAfterEntitySaved("castNameClaims", claimKey(existing.name), id, "キャスト削除");
 }
 
-export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, "name" | "status">, user: User) {
-  await requireUser(user);
+export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, "name" | "status">, user: User, storeDate?: string) {
+  await requireUser(user, storeDate !== undefined ? ["shop", "op"] : undefined);
+  if (storeDate !== undefined) await assertStoreTrialRegistration(value, storeDate);
   const id = value.id || entityId("staff");
   const timestamp = now();
   await runReadyTransaction(rootRef(`staff/${id}`), (current) => {
@@ -1855,7 +1955,7 @@ export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, 
     if (value.status === "departed" && String(value.departedAt || existing?.departedAt) < String(value.hiredAt || existing?.hiredAt)) throw new Error("退店日は採用日以降にしてください。");
     if (employmentType === "employee") {
       if (value.status === "trial") throw new Error("社員を体入スタッフとして登録することはできません。");
-      if (["hourlyRate", "hourlyRates", "trialHourlyRate", "trialDate", "convertedFromTrialId", "convertedToStaffId"]
+      if (["hourlyRate", "hourlyRates", "trialHourlyRate", "trialDailyRates", "trialDate", "convertedFromTrialId", "convertedToStaffId"]
         .some((key) => value[key as keyof StaffRecord] !== undefined || existing?.[key as keyof StaffRecord] !== undefined)) {
         throw new Error("社員には時給・体入・給与計算の設定は登録できません。");
       }
@@ -1863,6 +1963,8 @@ export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, 
         name, note: value.note ?? existing?.note ?? "", createdAt: existing?.createdAt || timestamp, updatedAt: timestamp });
     }
     const convertedFromTrialId = value.convertedFromTrialId ?? existing?.convertedFromTrialId;
+    if (existing?.status === "trial" && value.status !== "trial") throw new Error("体入スタッフの入店は体入からの入店登録で行ってください。");
+    assertTrialMasterEdit(existing, value);
     const hiredAt = value.hiredAt ?? existing?.hiredAt;
     const trialDate = value.trialDate ?? existing?.trialDate;
     const conversionDatesChanged = !existing
@@ -1896,6 +1998,8 @@ export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, 
       existing,
     );
     return clean({ ...withoutInternalFields(existing || {}), ...withoutInternalFields(value), hourlyRates,
+      trialHourlyRate: existing?.status === "trial" ? existing.trialHourlyRate : value.trialHourlyRate ?? existing?.trialHourlyRate,
+      trialDailyRates: existing?.trialDailyRates, trialMonthKey: trialMonthKey(existing, value),
       // 旧単価は移行前の参照値。月度変更で書き換えない。
       hourlyRate: existing?.hourlyRate ?? value.hourlyRate,
       name, note: value.note ?? "", createdAt: existing?.createdAt || timestamp, updatedAt: timestamp });
@@ -1916,7 +2020,7 @@ export async function convertTrialStaff(trialId: string, value: Partial<StaffRec
   if (incoming.employmentType !== undefined) throw new Error("体入スタッフを社員へ変更することはできません。社員を新規登録してください。");
   const hiredAt = incoming.hiredAt || "";
   if (!validDate(hiredAt)) throw new Error("採用日が正しくありません。");
-  if (!isStaffHireDateAfterTrial(initialTrial.trialDate, hiredAt)) throw new Error("採用日は体入日の翌日以降にしてください。");
+  if (!isStaffHireDateAfterTrial(latestTrialDate(initialTrial), hiredAt)) throw new Error("採用日は最終体入日の翌日以降にしてください。");
   validateStaffMonthlyPaySetting("active", incoming.hourlyRates, initialTrial.trialHourlyRate, hiredAt);
   const name = String(incoming.name || initialTrial.name || "").trim();
   if (!name) throw new Error("スタッフ名を入力してください。");
@@ -1931,11 +2035,11 @@ export async function convertTrialStaff(trialId: string, value: Partial<StaffRec
     );
     const trial = conversionLock.record;
     if (trial.deletedAt) throw new Error("この体入スタッフは削除されています。");
-    if (!isStaffHireDateAfterTrial(trial.trialDate, hiredAt)) throw new Error("採用日は体入日の翌日以降にしてください。");
+    if (!isStaffHireDateAfterTrial(latestTrialDate(trial), hiredAt)) throw new Error("採用日は最終体入日の翌日以降にしてください。");
     await assertConversionLockOwned(conversionLock);
     const storedActive = clean({
-      ...withoutInternalFields(trial), ...incoming, name, status: "active", trialDate: trial.trialDate, convertedFromTrialId: trialId,
-      trialHourlyRate: trial.trialHourlyRate,
+      ...withoutInternalFields(trial), ...incoming, name, status: "active", trialDate: latestTrialDate(trial), convertedFromTrialId: trialId,
+      trialHourlyRate: trial.trialHourlyRate, trialDailyRates: undefined, trialMonthKey: undefined,
       convertedToStaffId: undefined, departedAt: undefined, createdAt: timestamp, updatedAt: timestamp,
     }) as Record<string, unknown>;
     const conversionPlan = {
@@ -2250,14 +2354,42 @@ async function assertNoCancelledCastWork(closing: DailyClosing, message: string)
   if (masters.some((snapshot) => snapshot.val()?.entryCancelledAt)) throw new Error(message);
 }
 
+async function assertTrialCastMasters(value: DailyClosing, before: DailyClosing | null) {
+  const saved = Object.values(before?.casts || {});
+  await Promise.all(value.casts.filter((row) => row.kind === "trial").map(async (row) => {
+    // 過去日を再送するとき、登録当時の本人行はマスタの退店・削除後もそのまま使える。
+    const previous = saved.find((item) => item?.kind === "trial" && item.masterId === row.masterId && item.name === row.name);
+    if (previous && (row.trialRateCorrected || previous.hourlyRate === row.hourlyRate && !previous.trialRateCorrected)) return;
+    const master = (await get(rootRef(`casts/${row.masterId}`))).val() as CastRecord | null;
+    if (!master || master.status !== "trial" || master.deletedAt || master.name !== row.name
+      || !hasTrialDay(master, value.businessDate)) {
+      throw new Error(`${row.name}の体入登録が営業日と一致しません。体入キャストの照合をやり直してください。`);
+    }
+    if (!row.trialRateCorrected && row.hourlyRate !== trialRateOnDate(master, value.businessDate)) {
+      throw new Error(`${row.name}の体入時給が登録内容と異なります。再照合するか店舗データで体入時給を訂正してください。`);
+    }
+  }));
+}
+
 async function assertEmployeePaymentMasters(value: DailyClosing, before: DailyClosing | null) {
   const payments = normalizeDailyEmployeePayments(value.employeePayments ?? value.employeePaymentsJson);
   const recorded = normalizeDailyEmployeePayments(before?.employeePaymentsJson ?? before?.employeePayments);
   const ids = [...new Set([...value.staffWork.map((row) => row.staffId), ...payments.map((row) => row.staffId)])];
   const snapshots = await Promise.all(ids.map((id) => get(rootRef(`staff/${id}`))));
   const masters = new Map(ids.map((id, index) => [id, snapshots[index].val() as StaffRecord | null]));
+  const savedWork = Object.values(before?.staffWork || {});
   for (const work of value.staffWork) {
-    if (masters.get(work.staffId)?.employmentType === "employee") throw new Error(`${work.name}は社員です。社員日払い欄から入力してください。`);
+    const master = masters.get(work.staffId);
+    if (master?.employmentType === "employee") throw new Error(`${work.name}は社員です。社員日払い欄から入力してください。`);
+    if (work.kind !== "trial") continue;
+    const previous = savedWork.find((row) => row?.kind === "trial" && row.staffId === work.staffId && row.name === work.name);
+    if (!Number.isSafeInteger(work.hourlyRate) && previous?.hourlyRate !== work.hourlyRate) {
+      throw new Error(`${work.name}の体入時給を1円単位で入力してください。`);
+    }
+    if (!previous && (!master || master.status !== "trial" || master.deletedAt || master.name !== work.name
+      || !hasTrialDay(master, value.businessDate))) {
+      throw new Error(`${work.name}の体入登録が営業日と一致しません。体入スタッフを選び直してください。`);
+    }
   }
   for (const payment of payments) {
     const master = masters.get(payment.staffId);
@@ -2302,8 +2434,11 @@ export async function submitClosing(value: DailyClosing, user: User, expectedUpd
       throw new Error("現在は使用できない編集情報が含まれています。店舗の送信済みデータから再編集してください。");
     }
     validateDailyClosingForSubmission(value, before);
-    await assertEmployeePaymentMasters(value, before);
-    await assertNoCancelledCastWork(value, "入店取消済みの在籍キャストが含まれています。キャストの照合を修正してから送信してください。");
+    await Promise.all([
+      assertEmployeePaymentMasters(value, before),
+      assertTrialCastMasters(value, before),
+      assertNoCancelledCastWork(value, "入店取消済みの在籍キャストが含まれています。キャストの照合を修正してから送信してください。"),
+    ]);
     const monthStates = Object.entries((monthStatesSnapshot.val() || {}) as Record<string, AccountingMonthState>)
       .map(([month, state]) => ({ ...state, month }));
     assertCashLedgerChange(before ? { ...before, id: value.id } : null, value, asArray<DailyClosing>(allSnapshot.val()), monthStates);
