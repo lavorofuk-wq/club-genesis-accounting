@@ -823,8 +823,8 @@ export function calculateStaffPayroll(
       name: converted?.name || work.name,
       hours: 0,
       hourly: 0,
-      sales: adjustments.staffSalesAllowance[staffId] || 0,
-      bottle: adjustments.staffBottleAllowance[staffId] || 0,
+      sales: 0,
+      bottle: 0,
       gross: 0,
       daily: 0,
       net: 0,
@@ -845,8 +845,14 @@ export function calculateStaffPayroll(
       left.businessDate.localeCompare(right.businessDate) || left.staffId.localeCompare(right.staffId));
     const hourlyByDay = calculateDailyHourlyPay(hourlySources);
     const hourly = hourlyByDay.reduce((sum, day) => sum + day.amount, 0);
-    const gross = hourly + row.sales + row.bottle;
-    return { ...row, hourly, hourlyByDay, hourlySources, gross, net: gross - row.daily };
+    // 勤務の統合後に一人につき一度だけ、同月に入店した本人の体入時の月額手当を参照する。
+    const trialId = hourlySources.find((source) => source.kind === "trial" && source.staffId !== row.id)?.staffId;
+    // 在籍側に保存した訂正は0円を含めて優先し、未入力の項目だけ引き継ぐ。
+    const allowance = (amounts: Record<string, number>) => amounts[row.id] ?? (trialId ? amounts[trialId] : undefined) ?? 0;
+    const sales = allowance(adjustments.staffSalesAllowance);
+    const bottle = allowance(adjustments.staffBottleAllowance);
+    const gross = hourly + sales + bottle;
+    return { ...row, hourly, hourlyByDay, hourlySources, sales, bottle, gross, net: gross - row.daily };
   });
 }
 

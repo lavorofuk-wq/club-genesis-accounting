@@ -156,6 +156,14 @@ export function cashFundingIssues(cash: CashReconciliation): string[] {
   return [];
 }
 
+/** 画面と保存時の判定を揃える。前日の未返済額が不明な場合、本人が確認した開始額を別の値に置き換えない。 */
+export function cashFundingContextDifferences(expected: CashFundingDraftContext, funding: CashFunding) {
+  return (Object.keys(expected) as Array<keyof CashFundingDraftContext>).filter((key) =>
+    key === "openingPersonalDebt" && expected[key] === null
+      ? funding.schema === 1 && funding.openingPersonalDebt !== 0
+      : funding[key] !== expected[key]);
+}
+
 /** その日の実績と最新の前営業日を照合する。保存済み金額は変更しない。 */
 export function cashDayIssues(row: DailyClosing, closings: DailyClosing[]): string[] {
   try {
@@ -163,12 +171,7 @@ export function cashDayIssues(row: DailyClosing, closings: DailyClosing[]): stri
     const issues = cashFundingIssues(row.cash);
     if (issues.length) return issues.map((message) => `${row.businessDate}：${message}`);
     const expected = cashFundingDraftContext(closings, row.businessDate, row.cash.cashFloat, row.id);
-    const funding = row.cash.funding;
-    const changed = (Object.keys(expected) as Array<keyof CashFundingDraftContext>).some((key) =>
-      // schema 2の明示確認残高は、前日の記録が無ければ数値を推定して置き換えない。
-      key === "openingPersonalDebt" && expected[key] === null
-        ? funding.schema === 1 && funding.openingPersonalDebt !== 0
-        : funding[key] !== expected[key]);
+    const changed = cashFundingContextDifferences(expected, row.cash.funding).length > 0;
     return changed ? [`${row.businessDate}の現金繰越が前営業日の記録と一致しません。保存済みの補充・返済額を保持し、最新の前提との差を確認して再送してください。`] : [];
   } catch (error) {
     return [`${row.businessDate}：${error instanceof Error ? error.message : "現金繰越を確認できません。"}`];

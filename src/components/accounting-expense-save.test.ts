@@ -53,9 +53,9 @@ function elements(node: ReactNode): Element[] {
 }
 const dirty = vi.fn();
 const run = vi.fn(async (action: () => Promise<unknown>) => { await action(); return true; });
-function render(data: AccountingWorkspaceData, busy = false) {
+function render(data: AccountingWorkspaceData, busy = false, section: "expenses" | "staffPayroll" | "balance" = "expenses") {
   hooks.cursor = 0; hooks.effects = [];
-  const element = AccountingForms({ section: "expenses", data, user: { uid: "test" } as never, busy, run, onDirtyChange: dirty });
+  const element = AccountingForms({ section, data, user: { uid: "test" } as never, busy, run, onDirtyChange: dirty });
   const tree = (element.type as (props: typeof element.props) => ReactNode)(element.props);
   for (const effect of hooks.effects) effect();
   return tree;
@@ -63,6 +63,26 @@ function render(data: AccountingWorkspaceData, busy = false) {
 beforeEach(() => { hooks.refs = []; hooks.drafts.clear(); hooks.drafts.set("accounting.monthly.month", month); dirty.mockClear(); run.mockClear(); vi.mocked(saveMonthlyAdjustments).mockReset().mockResolvedValue(undefined); });
 
 describe("追加経費保存後の月次同期", () => {
+  it.each(["staffPayroll", "balance"] as const)("破棄して%sへ移動したら同月の画面外の変更も保存に混入しない", async (section) => {
+    const data = fixture({ ...base, consumptionTaxRate: 3, cardFee: 130 });
+    render(data);
+    const key = "accounting.monthly.adjustments";
+    hooks.drafts.set(key, { ...base, consumptionTaxRate: 7.77, cardFee: 888, fixedExpenses: [{ account: "破棄", amount: 800 }] });
+    render(data);
+    expect(dirty).toHaveBeenLastCalledWith(true);
+    render(data, false, section);
+    const clean = render(data, false, section);
+    expect(hooks.drafts.get("accounting.monthly.month")).toBe(month);
+    expect(hooks.drafts.get(key)).toMatchObject({ month, revision: 3, consumptionTaxRate: 3, cardFee: 130, fixedExpenses: [] });
+    expect(elements(clean).find(row => row.props.children === "経理入力を保存")?.props.disabled).toBe(true);
+    hooks.drafts.set(key, { ...hooks.drafts.get(key) as MonthlyAdjustments, staffSalesAllowance: { one: 900 } });
+    const changed = render(data, false, section);
+    await elements(changed).find(row => row.props.children === "経理入力を保存")?.props.onClick();
+    expect(vi.mocked(saveMonthlyAdjustments).mock.calls[0]?.[0]).toMatchObject({
+      month, consumptionTaxRate: 3, cardFee: 130, fixedExpenses: [], staffSalesAllowance: { one: 900 },
+    });
+  });
+
   it("FirebaseのID順で明細が反転して返っても保存済みと認識して新revisionを採用する", () => {
     const data = fixture(base);
     render(data);

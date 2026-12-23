@@ -6,7 +6,7 @@ import { useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import { hoursBetweenQuarter, type WorkspaceData } from "@/domain/gms";
 import { castIntroducerForDisplay } from "@/domain/cast-monthly";
-import { hasTrialDay } from "@/domain/trial-days";
+import { trialNameIds } from "@/domain/trial-registration";
 import { saveCast, saveStaff, updateTrialDay } from "@/lib/firebase/repository";
 import { Field, Modal, MoneyInput, yen } from "./ui";
 import { findRepeatTrials, trialHistory, type TrialPerson } from "./trial-history";
@@ -110,8 +110,8 @@ function RegistrationForDay({ shop, draftState, kind, businessDate: date, data, 
     if (!Number.isSafeInteger(rate) || rate <= 0) return setError("体入時給は1円以上の整数を入力してください。");
     if (!cast && (![startTime, endTime].every((time) => /^([01]\d|2[0-3]):[0-5]\d$/.test(time))
       || hoursBetweenQuarter(startTime, endTime) <= 0)) return setError("出勤時刻と退勤時刻を確認してください。");
-    if (!shop && !searching && people.some((p) => p.status === "trial" && !p.deletedAt && p.name === name
-      && p.trialDate?.startsWith(month) && (p.trialDate <= date || hasTrialDay(p, date)))) {
+    const knownIds = shop || searching ? [] : trialNameIds(people, name, date);
+    if (knownIds.length) {
       if (!window.confirm(`今月は同名の体入記録があります。同じ方の再体入は「2回目以降の${label}を検索」から登録してください。\n別人として「${name}」を新規登録しますか？`)) return;
     }
     submitting.current = true;
@@ -123,15 +123,17 @@ function RegistrationForDay({ shop, draftState, kind, businessDate: date, data, 
             if (chosen) {
               id = await shopRequest<string>("trialRepeat", { ...scope, name, rate, personId: chosen.id, personVersion: chosen.updatedAt });
             } else {
-              const register = (distinct: boolean) => shopRequest<{ id?: string; duplicate?: boolean }>("trialNew", {
-                ...scope, name, rate, distinct, legalName: draft.legalName.trim(), note: draft.note.trim(), introducerId: draft.introducerId,
+              const register = (confirmation?: string) => shopRequest<{ id?: string; duplicate?: boolean; confirmation?: string }>("trialNew", {
+                ...scope, name, rate, distinct: Boolean(confirmation), confirmation,
+                legalName: draft.legalName.trim(), note: draft.note.trim(), introducerId: draft.introducerId,
               });
-              let result = await register(false);
+              let result = await register();
               if (result.duplicate) {
+                if (!result.confirmation) throw new Error("体入の登録状況を確認できません。最新データを読み込んでください。");
                 if (!window.confirm("同じ月に同名の体入記録があります。同じ方は再体入検索から登録してください。別人として新規登録しますか？")) {
                   throw new Error("新規登録を取り消しました。");
                 }
-                result = await register(true);
+                result = await register(result.confirmation);
               }
               if (!result.id) throw new Error("登録結果を確認できません。");
               id = result.id;
@@ -142,8 +144,8 @@ function RegistrationForDay({ shop, draftState, kind, businessDate: date, data, 
           } else {
             const fields = { name, status: "trial" as const, trialDate: date, trialHourlyRate: rate, note: draft.note.trim() };
             id = cast
-              ? await saveCast({ ...fields, legalName: draft.legalName.trim(), introducerId: draft.introducerId || undefined, hourlyRates: {} }, user, month, date)
-              : await saveStaff(fields, user, date);
+              ? await saveCast({ ...fields, legalName: draft.legalName.trim(), introducerId: draft.introducerId || undefined, hourlyRates: {} }, user, month, date, knownIds)
+              : await saveStaff(fields, user, date, knownIds);
           }
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : "登録に失敗しました。入力内容を確認してください。");

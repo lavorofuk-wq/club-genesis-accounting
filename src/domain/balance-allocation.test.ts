@@ -332,6 +332,22 @@ describe("収支表の日別給与配分", () => {
     expect(() => allocateBalancePayroll(input)).toThrow("2026-09月度の適用時給が未設定");
   });
 
+  it("同月入店前の売上・ボトル手当を、再体入の回数や勤務順によらず給与と収支へ一度だけ反映する", () => {
+    const member = staffMaster({ convertedFromTrialId: "trial", hiredAt: "2026-09-03" });
+    const trial = staffWork({ staffId: "trial", kind: "trial", dailyPayment: 6_000 });
+    const input = fixture([
+      closing(3, { staffWork: [staffWork()] }),
+      closing(1, { staffWork: [trial], staffDailyPaymentTotal: 6_000 }),
+      closing(2, { staffWork: [trial], staffDailyPaymentTotal: 6_000 }),
+    ], { staff: [member], adjustments: { staffSalesAllowance: { trial: 5_000 }, staffBottleAllowance: { trial: 1_000 } } });
+    expect(input.results.balance.staff).toBe(24_000);
+    expect(allocateBalancePayroll(input).byDate.map((day) => day.employeeGross)).toEqual([6_000, 6_000, 12_000]);
+    const { results, closings, staff } = input;
+    expect(buildStaffPaymentExport({ month, results, closings, staff }).rows).toMatchObject([{
+      id: member.id, group: "regular", hourly: 18_000, sales: 5_000, bottle: 1_000, gross: 24_000, daily: 12_000, net: 12_000,
+    }]);
+  });
+
   it("同月体入→在籍スタッフは明示IDのみを使い、退店・削除済みアーカイブでも配分できる", () => {
     const staff = staffMaster({ convertedFromTrialId: "trial-staff", hourlyRate: 2_000 });
     const input = fixture([

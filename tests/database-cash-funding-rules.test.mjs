@@ -281,6 +281,11 @@ test("店舗サーバーからの新規送信と差戻し再送には、店舗�
     }
     record.shopOperatorUid = "shop_1";
     assert.equal(write(), true);
+    // 送信と同時に保存する受領確認用のIDは現金の監査記録や操作権限に影響しない。
+    record.shopSubmissionReceipt = "9a86a03e-9ca1-4d6d-854f-1b6cf13f2cec";
+    assert.equal(write(), true);
+    assert.equal(check(rules.history.$id.$field[".validate"], old, next,
+      historyPath + "/shopSubmissionReceipt", "shopServerDev", "shopSubmissionReceipt"), true);
     for (const role of ["shop", "shopServerMain", "accounting"]) {
       assert.equal(write(role), false, role);
       if (revision) assert.equal(audit(role), false, role);

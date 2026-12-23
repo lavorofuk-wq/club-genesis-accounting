@@ -209,4 +209,17 @@ describe("美容室手当の保存境界", () => {
     await expect(save(true)).rejects.toThrow("出勤・キャスト照合と月次確定状態");
     expect(records()).toBeUndefined();
   });
+  it("照合先の同日記録が別POSを参照する相互入替は元手当の抑制を失うため拒否する", async () => {
+    const castB = cast({ id: "cast_b" });
+    const rowB = dailyCast({ masterId: "cast_b", posCastId: "pos_b", beautyAllowance: 500 });
+    seed([closing({ casts: [dailyCast({ beautyAllowance: 500 }), rowB] })], [cast(), castB]);
+    await save(false);
+    await saveBeautyAllowanceDay(month, "cast_b", date, false, 1, user);
+    const before = structuredClone(records());
+    seed([closing({ casts: [dailyCast({ masterId: "cast_b", beautyAllowance: 500 }), dailyCast({ posCastId: "pos_b", beautyAllowance: 500 })] })], [cast(), castB]);
+    await expect(save(true, 2)).rejects.toThrow("日次のキャスト照合");
+    await expect(saveBeautyAllowanceDay(month, "cast_b", date, true, 2, user)).rejects.toThrow("日次のキャスト照合");
+    expect(records()).toEqual(before);
+  });
+
 });

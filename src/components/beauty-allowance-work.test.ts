@@ -200,4 +200,36 @@ describe("美容室手当の登録", () => {
     expect(button(render(data), "記録を保存").props.disabled).toBe(true);
   });
 
+  it("保存API成功後の再読込失敗でも入力を破棄せず、確認できるまで保持する", async () => {
+    const data = fixture(); open(data); button(render(data), "否（0円）").props.onClick();
+    const reloadFailure: Props["run"] = async (action) => { await action(); return false; };
+    button(render(data, false, reloadFailure), "記録を保存").props.onClick();
+    await vi.waitFor(() => expect(text(render(data))).toContain("保存結果を確認できませんでした"));
+    expect(saveBeautyAllowanceDay).toHaveBeenCalledExactlyOnceWith(month, "cast", date, false, 8, user);
+    expect(panel()?.date).toBe(date); expect(panel()?.eligible).toBe(false); expect(panel()?.revision).toBe(8);
+  });
+  it("同じ日次の人物照合が変わったら版番号が同じでも保存を止める", () => {
+    const data = fixture();
+    data.closings = [{ id: "closing", businessDate: date, status: "submitted", casts: [{ masterId: "cast", posCastId: "pos-cast", kind: "regular", name: "あい" }] }] as never;
+    open(data); button(render(data), "可（500円）").props.onClick();
+    data.closings[0].casts[0].masterId = "other";
+    const tree = render(data);
+    expect(text(tree)).toContain("元データが更新されました");
+    expect(button(tree, "記録を保存").props.disabled).toBe(true);
+    button(tree, "記録を保存").props.onClick();
+    expect(saveBeautyAllowanceDay).not.toHaveBeenCalled(); expect(panel()?.eligible).toBe(true);
+  });
+  it("未保存の別日移動は取消で元日を保持し、破棄確認後にだけ新しい日を開く", () => {
+    const data = fixture(), nextDate = month + "-03";
+    hooks.attendance.cast.push({ businessDate: nextDate, closingId: "next-closing", index: 0, posCastId: "pos-cast" });
+    open(data); button(render(data), "可（500円）").props.onClick();
+    calendar(render(data)).props.onSelect(nextDate);
+    expect(text(render(data))).toContain("保存していない入力を破棄");
+    button(render(data), "戻る").props.onClick();
+    expect(panel()?.date).toBe(date); expect(panel()?.eligible).toBe(true);
+    calendar(render(data)).props.onSelect(nextDate); button(render(data), "破棄して移動").props.onClick();
+    expect(panel()?.date).toBe(nextDate); expect(panel()?.eligible).toBe(null);
+    expect(saveBeautyAllowanceDay).not.toHaveBeenCalled();
+  });
+
 });

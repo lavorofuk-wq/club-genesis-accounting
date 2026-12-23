@@ -1,4 +1,4 @@
-import { get, onValue, serverTimestamp, set, update, ref, query, orderByChild, equalTo } from "firebase/database";
+import { get, onValue, serverTimestamp, update, ref, query, orderByChild, equalTo } from "firebase/database";
 import type { User } from "firebase/auth";
 import { database, rootRef } from "./client";
 import { readOneShotValue } from "./one-shot-value";
@@ -63,6 +63,7 @@ import { validateAccountingExpenseInputs, validateConsumptionTaxRate } from "@/d
 import { castAccountingAttendanceSources, castAccountingInputTotals, normalizeCastAccountingInputs } from "@/domain/cast-accounting-inputs";
 import { castHasApprovedRegularWork, castHasApprovedWork, isCastMonth } from "@/domain/cast-monthly";
 import { hasTrialDay, latestTrialDate, trialRateOnDate } from "@/domain/trial-days";
+import { newTrialId, trialConflict } from "@/domain/trial-registration";
 import { buildCastSalesRankingRoster, normalizeCastSalesRankingRoster } from "@/domain/cast-sales-ranking";
 import type { TransportSettings, TransportMonth } from "@/domain/transport";
 import { isCastTransportAmount, normalizeTransportSettings, normalizeTransportMonth, transportCastDays, transportAttendance, transportUnresolvedLegacyInputs } from "@/domain/transport";
@@ -1504,16 +1505,19 @@ export async function saveCast(
   user: User,
   month?: string,
   storeDate?: string,
+  knownTrialIds: readonly string[] = [],
 ) {
   await requireUser(user, storeDate !== undefined ? ["shop", "op"] : undefined);
   if (storeDate !== undefined) await assertStoreTrialRegistration(value, storeDate);
   if (month !== undefined && !isCastMonth(month)) throw new Error("キャストデータの対象月が正しくありません。");
-  const id = value.id || entityId("cast");
   // 紹介者の再設定月は端末時計ではなくFirebaseサーバー時計で決める。
   const serverClock = await firebaseServerNow();
   const timestamp = serverClock.timestamp;
-  const [existingSnapshot, allSnapshot] = await Promise.all([get(rootRef(`casts/${id}`)), get(rootRef("casts"))]);
-  const before = existingSnapshot.val() as CastRecord | null;
+  const [existingSnapshot, allSnapshot] = await Promise.all([value.id ? get(rootRef(`casts/${value.id}`)) : null, get(rootRef("casts"))]);
+  const id = value.id || (value.status === "trial" && validDate(value.trialDate)
+    ? await newTrialId("cast", value.name, value.trialDate!, asArray<CastRecord>(allSnapshot.val()), knownTrialIds)
+    : entityId("cast"));
+  const before = (existingSnapshot?.val() ?? null) as CastRecord | null;
   if (value.id && !before) throw new Error("対象のキャストデータが見つかりません。最新データを読み込んでください。");
   if ((before as (CastRecord & { deletedAt?: string }) | null)?.deletedAt) throw new Error("このキャストデータは削除されています。最新データを読み込んでください。");
   assertConversionUnlocked(before as (CastRecord & ConversionLockCarrier) | null);
@@ -1625,6 +1629,7 @@ export async function saveCast(
     } else {
       await runReadyTransaction(rootRef(`casts/${id}`), (current) => {
         const existing = current as CastRecord | null;
+        if (!value.id && existing && value.status === "trial") throw new Error(trialConflict);
         if (value.id && !existing) throw new Error("対象のキャストデータが見つかりません。最新データを読み込んでください。");
         if ((existing as (CastRecord & { deletedAt?: string }) | null)?.deletedAt) throw new Error("このキャストデータは削除されています。最新データを読み込んでください。");
         assertConversionUnlocked(existing as (CastRecord & ConversionLockCarrier) | null);
@@ -1933,13 +1938,16 @@ export async function deleteCast(id: string, expectedUpdatedAt: string, user: Us
   if (existing.status === "active") await releaseClaimAfterEntitySaved("castNameClaims", claimKey(existing.name), id, "キャスト削除");
 }
 
-export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, "name" | "status">, user: User, storeDate?: string) {
+export async function saveStaff(value: Partial<StaffRecord> & Pick<StaffRecord, "name" | "status">, user: User, storeDate?: string, knownTrialIds: readonly string[] = []) {
   await requireUser(user, storeDate !== undefined ? ["shop", "op"] : undefined);
   if (storeDate !== undefined) await assertStoreTrialRegistration(value, storeDate);
-  const id = value.id || entityId("staff");
+  const id = value.id || (value.status === "trial" && validDate(value.trialDate)
+    ? await newTrialId("staff", value.name, value.trialDate!, asArray<StaffRecord>((await get(rootRef("staff"))).val()), knownTrialIds)
+    : entityId("staff"));
   const timestamp = now();
   await runReadyTransaction(rootRef(`staff/${id}`), (current) => {
     const existing = current as (StaffRecord & ConversionLockCarrier) | null;
+    if (!value.id && existing && value.status === "trial") throw new Error(trialConflict);
     if (value.id && !existing) throw new Error("対象のスタッフデータが見つかりません。最新データを読み込んでください。");
     if (existing?.deletedAt) throw new Error("このスタッフデータは削除されています。最新データを読み込んでください。");
     assertConversionUnlocked(existing);
@@ -2343,8 +2351,16 @@ export async function deleteLiquor(id: string, expectedUpdatedAt: string, user: 
   await releaseClaimAfterEntitySaved("liquorClaims", claimKey(existing.kind, existing.name, existing.salePrice), id, "酒代原価削除");
 }
 
-export async function saveCashFloat(amount: number, user: User) {
-  await requireUser(user); await set(rootRef("config/cashFloat"), amount);
+export async function saveCashFloat(amount: number, user: User, expectedAmount: number) {
+  await requireUser(user, ["accounting", "op"]);
+  if (!nonNegative(amount) || !nonNegative(expectedAmount)) throw new Error("つり銭設定額を確認してください。");
+  await runReadyTransaction(rootRef("config/cashFloat"), (current) => {
+    // 未設定の初期値は読込時と同じ20万円。0円の設定は有効。
+    if ((current ?? 200000) !== expectedAmount) {
+      throw new Error("別の端末でつり銭設定額が変更されています。入力額を控え、「最新データを読込」で確認してください。");
+    }
+    return amount;
+  }, { applyLocally: false });
 }
 
 async function assertNoCancelledCastWork(closing: DailyClosing, message: string) {
@@ -2895,9 +2911,12 @@ export async function saveBeautyAllowanceDay(month: string, castId: string, busi
   if (!anchor.attendancePosCastId) throw new Error("美容室手当の本人のPOS出勤識別子を確認できません。日次の出勤を確認してください。");
   if (eligible && previous && (previous.attendanceClosingId !== anchor.attendanceClosingId || previous.attendancePosCastId !== anchor.attendancePosCastId)) {
     const oldClosing = data.closings.find((closing) => closing.id === previous.attendanceClosingId && closing.businessDate === businessDate);
-    const unresolvedRemap = oldClosing?.casts.some((row) => row.kind === "regular" && row.posCastId === previous.attendancePosCastId
-      && row.masterId !== castId && row.beautyAllowance > 0 && !previousMonth.casts[row.masterId]?.[businessDate]);
-    if (unresolvedRemap) throw new Error("元のPOS出勤に旧手当が残っています。照合先キャストの美容室手当の可否を先に確認・登録してください。");
+    const unresolvedRemap = oldClosing?.casts.some((row) => {
+      if (row.kind !== "regular" || row.posCastId !== previous.attendancePosCastId || row.masterId === castId || row.beautyAllowance <= 0) return false;
+      const replacement = previousMonth.casts[row.masterId]?.[businessDate];
+      return !replacement || replacement.attendanceClosingId !== previous.attendanceClosingId || replacement.attendancePosCastId !== previous.attendancePosCastId;
+    });
+    if (unresolvedRemap) throw new Error("元のPOS出勤に旧手当が残っています。日次のキャスト照合を確認し、照合先キャストの美容室手当が元のPOS出勤を参照しているか確認してください。");
   }
   const day = { eligible, attendanceClosingId: anchor.attendanceClosingId, attendanceIndex: anchor.attendanceIndex, attendancePosCastId: anchor.attendancePosCastId };
   try {

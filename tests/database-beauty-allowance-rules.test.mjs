@@ -176,3 +176,19 @@ test("同じ本人の通常のPOS識別子変更・行順の修復は許可す�
   reordered.day.attendanceIndex = 1;
   assert.equal(allowed(reordered), true);
 });
+
+test("照合先に同日記録が存在しても元POS・元日次への抑制引継ぎがなければ参照変更を拒否する", () => {
+  for (const anchor of [
+    { attendanceClosingId: "daily_20260902", attendancePosCastId: "pos_b" },
+    { attendanceClosingId: "daily_other", attendancePosCastId: "pos_1" },
+  ]) {
+    const f = existing();
+    f.old["accounting-dev"].history.daily_20260902.casts = [
+      { masterId: "cast_b", kind: "regular", posCastId: "pos_1", beautyAllowance: 500 },
+      { masterId: "cast_1", kind: "regular", posCastId: "pos_b", beautyAllowance: 500 },
+    ];
+    f.old["accounting-dev"].beautyMonths[month].casts.cast_b = { [businessDate]: { eligible: false, attendanceIndex: 1, ...anchor } };
+    f.day.attendanceIndex = 1; f.day.attendancePosCastId = "pos_b";
+    assert.equal(allowed(f), false);
+  }
+});

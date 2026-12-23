@@ -97,11 +97,33 @@ describe("店舗用APIで渡す業務別のデータ", () => {
     expect(await call("trialRepeat", payload)).toBe("trial");
     expect(repo.updateTrialDay).toHaveBeenCalledWith("cast", trial, date, 4000, "add", actor.service);
     const register = { ...p, legalName: "体験者2", note: "", rate: 5000, distinct: false, introducerId: "" };
-    expect(await call("trialNew", register)).toEqual({ duplicate: true });
+    const result = await call("trialNew", register) as { duplicate: boolean; confirmation: string };
+    expect(result).toEqual({ duplicate: true, confirmation: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(repo.saveCast).not.toHaveBeenCalled();
+    await expect(call("trialNew", { ...register, distinct: true })).rejects.toThrow("同名");
+    await expect(call("trialNew", { ...register, distinct: true, confirmation: "0".repeat(64) })).rejects.toThrow("同名");
     repo.saveCast.mockResolvedValueOnce("new");
-    expect(await call("trialNew", { ...register, distinct: true })).toEqual({ id: "new" });
-    expect(repo.saveCast).toHaveBeenCalledWith(expect.objectContaining({ status: "trial", trialDate: date, trialHourlyRate: 5000 }), actor.service, month, date);
+    const approved = { ...register, distinct: true, confirmation: result.confirmation };
+    expect(await call("trialNew", approved)).toEqual({ id: "new" });
+    expect(repo.saveCast).toHaveBeenCalledWith(expect.objectContaining({ status: "trial", trialDate: date, trialHourlyRate: 5000 }), actor.service, month, date, [trial.id]);
+    data.casts.push({ ...data.casts[1], id: "new", trialDate: date });
+    await expect(call("trialNew", approved)).rejects.toThrow("同名");
+    expect(repo.saveCast).toHaveBeenCalledTimes(1);
+  });
+
+  it("体入スタッフも確認後の同名追加・営業日の変更を検出し、同月の別人だけ追加する", async () => {
+    data.staff.push({ ...data.staff[0], id: "old", status: "trial", name: "山田", trialDate: date });
+    const fields = { businessDate: date, kind: "staff", name: " 山田 ", legalName: "", note: "", rate: 2000, distinct: false };
+    const result = await call("trialNew", fields) as { confirmation: string };
+    expect(result).toEqual({ duplicate: true, confirmation: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const approved = { ...fields, distinct: true, confirmation: result.confirmation };
+    await expect(call("trialNew", { ...approved, businessDate: "2026-09-16" })).rejects.toThrow("同名");
+    repo.saveStaff.mockResolvedValueOnce("new");
+    expect(await call("trialNew", approved)).toEqual({ id: "new" });
+    expect(repo.saveStaff).toHaveBeenCalledWith(expect.objectContaining({ name: "山田" }), actor.service, date, ["old"]);
+    data.staff.push({ ...data.staff[1], id: "new" });
+    await expect(call("trialNew", approved)).rejects.toThrow("同名");
+    expect(repo.saveStaff).toHaveBeenCalledTimes(1);
   });
 
   it("送迎・美容室は専用の保存を呼び、その他の原本取得を行わない", async () => {
