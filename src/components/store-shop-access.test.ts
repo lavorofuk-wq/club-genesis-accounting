@@ -6,6 +6,7 @@ import type { DailyClosing, PosClosingV3 } from "@/domain/gms";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import type { ShopDay } from "@/domain/shop-data";
 import { shopOperation } from "@/lib/shop/operations";
+import { ShopSubmissionUnconfirmed } from "@/lib/shop-client";
 import { shopWorkspace } from "@/lib/shop/projection";
 import { DailyPreview, StoreWork } from "./store-work";
 
@@ -18,7 +19,9 @@ const ui = vi.hoisted(() => ({
   file: undefined as undefined | ((value: unknown) => Promise<void>),
   request: vi.fn(), direct: vi.fn(), load: vi.fn(), parse: vi.fn(),
 }));
-vi.mock("@/lib/shop-client", () => ({ shopRequest: ui.request }));
+vi.mock("@/lib/shop-client", async (original) => ({
+  ...await original<typeof import("@/lib/shop-client")>(), shopRequest: ui.request,
+}));
 vi.mock("@/lib/firebase/repository", () => ({
   loadWorkspaceData: ui.load, submitClosing: ui.direct, withdrawClosing: ui.direct, deleteUnapprovedClosing: ui.direct,
 }));
@@ -100,10 +103,13 @@ const day: ShopDay = { data: workspace, cashContext: context, duplicate: false }
 const selected = { id: returned.id, updatedAt: returned.updatedAt, businessDate: date };
 const file = (value: PosClosingV3) => ({ currentTarget: { files: [{ text: async () => JSON.stringify(value) }], value: "pos.json" } });
 
-async function render(data = workspace, refreshed = true) {
+async function render(data = workspace, refreshed = true, errors?: unknown[]) {
   ui.index = 0; ui.effectIndex = 0; ui.buttons.clear(); ui.file = ui.check = undefined;
   const markup = renderToStaticMarkup(createElement(StoreWork, { data, shop: true, user: { uid: "shop" } as User, busy: false,
-    run: async (action) => { await action(); return refreshed; } }));
+    run: async (action) => {
+      try { await action(); return refreshed; }
+      catch (error) { if (!errors) throw error; errors.push(error); return false; }
+    } }));
   for (const effect of ui.effects.splice(0)) effect();
   await new Promise((resolve) => setTimeout(resolve, 0));
   return markup;
@@ -177,7 +183,7 @@ describe("店舗専用の営業日作成", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(ui.request).toHaveBeenCalledTimes(2);
     expect(ui.direct).toHaveBeenCalledWith(expect.objectContaining({
-      id: "daily_20260916", checksum: source.checksum,
+      id: "daily_20260916", checksum: source.checksum, shopSubmissionReceipt: expect.stringMatching(/^[a-f0-9-]{36}$/),
       casts: [
         expect.objectContaining({ masterId: "c1", hourlyRate: 5000, honShimeiCount: 1, dohanCount: 1, dohanBack: 5000,
           liquorCost: 6250, bottles: [expect.objectContaining({ backAmount: 2810 })], drinkSales: 2000 }),
@@ -315,6 +321,58 @@ describe("店舗専用の営業日作成", () => {
     expect(markup).toContain("現金記録の追加・変更理由");
     expect(markup).not.toContain("前営業日の現金残額</td>");
     expect(ui.buttons.has("現金照合内容を確認して送信確認へ")).toBe(false);
+  });
+
+  it.each([0, 10000])("前営業日の記録がなければ確認済みの未返済額%s円を誤って変更扱いしない", async (debt) => {
+    const context = { previousClosingId: "", previousBusinessDate: "", previousClosingCash: 200000,
+      openingShortfall: 0, openingPersonalDebt: null };
+    const funding = { ...returned.cash.funding!, ...context, companyReplenishment: 0, openingPersonalDebt: debt, closingPersonalDebt: debt };
+    const data = { ...workspace, closings: [{ ...returned, cash: { ...returned.cash, funding } }] };
+    ui.request.mockResolvedValueOnce({ ...day, data, cashContext: context });
+    ui.draft["store.shop.editing"] = selected;
+    await render(data); await render(data);
+    ui.buttons.get("店舗データを確認して現金照合へ")!();
+    const markup = await render(data);
+    expect(markup).not.toMatch(/前営業日の前提が保存時から変わっています|現金記録の追加・変更理由/);
+    expect(ui.buttons.has("現金照合内容を確認して送信確認へ")).toBe(false);
+    ui.check!({ target: { checked: true } });
+    await render(data);
+    expect(ui.buttons.has("現金照合内容を確認して送信確認へ")).toBe(true);
+  });
+
+  it.each([true, false])("再送の成功応答が届かなくても、同じ操作の確認に成功したときだけ下書きを閉じる（自動確認成功=%s）", async (confirmed) => {
+    ui.draft["store.shop.editing"] = selected;
+    await render(); await render();
+    ui.buttons.get("店舗データを確認して現金照合へ")!();
+    await render();
+    ui.check!({ target: { checked: true } });
+    await render();
+    ui.buttons.get("現金照合内容を確認して送信確認へ")!();
+    const errors: unknown[] = [];
+    await render(workspace, true, errors);
+    ui.request.mockRejectedValueOnce(new ShopSubmissionUnconfirmed()).mockResolvedValueOnce(confirmed);
+    ui.buttons.get("確認済み・経理へ再送")!();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const receipt = ui.request.mock.calls.find(([action]) => action === "submit")![1].receipt;
+    const proof = { id: selected.id, expectedUpdatedAt: selected.updatedAt, businessDate: date,
+      receipt, submissionId: pos.submissionId, checksum: pos.checksum };
+    expect(receipt).toMatch(/^[a-f0-9-]{36}$/);
+    expect(ui.request).toHaveBeenLastCalledWith("submitReceipt", proof);
+    if (!confirmed) {
+      expect(errors[0]).toBeInstanceOf(ShopSubmissionUnconfirmed);
+      expect(ui.draft["store.shop.editing"]).toEqual(selected);
+      ui.request.mockRejectedValueOnce(new Error("営業日の状態を確認できません。"));
+      await render();
+      const blocked = await render();
+      expect(blocked).not.toContain("非公開時給の人");
+      ui.request.mockResolvedValueOnce(true);
+      ui.buttons.get("送信結果を再確認")!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(ui.request).toHaveBeenLastCalledWith("submitReceipt", proof);
+    } else expect(errors).toHaveLength(0);
+    expect(ui.request.mock.calls.filter(([action]) => action === "submit")).toHaveLength(1);
+    expect(ui.draft["store.shop.editing"]).toBeNull();
+    expect(await render()).not.toContain("勤務を訂正");
   });
 
   it.each([true, false])("店舗APIで版付き再送が完了したら送信明細を閉じる（再読込成功=%s）", async (refreshed) => {

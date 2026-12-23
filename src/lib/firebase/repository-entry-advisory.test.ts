@@ -67,6 +67,49 @@ beforeEach(() => {
   });
 });
 
+describe.each(["cast", "staff"] as const)("同名の新規体入登録 %s", (kind) => {
+  const date = "2026-09-08";
+  const path = kind === "cast" ? "casts" : "staff";
+  const register = (name: string, known: string[], storeDate?: string) => {
+    const fields = { name, status: "trial" as const, trialDate: date, trialHourlyRate: 2000, note: "" };
+    return kind === "cast"
+      ? saveCast({ ...fields, legalName: "テスト", hourlyRates: {} }, user, "2026-09", storeDate, known)
+      : saveStaff(fields, user, storeDate, known);
+  };
+  it("店舗と共通で同時に作成しても1件だけを保存し、別人確認後の同時登録も1件だけ追加する", async () => {
+    const ids: string[] = [];
+    for (const _ of [1, 2]) {
+      const outcomes = await Promise.allSettled([register("さくら", ids, date), register(" さくら ", ids)]);
+      const successes = outcomes.filter((item) => item.status === "fulfilled");
+      expect(successes).toHaveLength(1);
+      expect(outcomes.find((item) => item.status === "rejected")?.reason.message).toContain("同名");
+      const id = successes[0].value;
+      expect(id).toMatch(new RegExp("^" + kind + "_[0-9a-f]{32}$"));
+      expect(ids).not.toContain(id);
+      await expect(register("さくら", ids)).rejects.toThrow("同名");
+      ids.push(id);
+      ids.sort();
+      expect(memory.read(path + "/" + id)).toMatchObject({ name: "さくら", trialDate: date });
+    }
+    const rows = Object.values(memory.read(path) as Record<string, { name: string }>);
+    expect(rows.filter((row) => row.name === "さくら")).toHaveLength(2);
+  });
+  it("改名済み・削除済みのIDと元の勤務記録を引き継がない", async () => {
+    const original = await register("あき", []);
+    memory.write(path + "/" + original + "/name", "改名");
+    memory.write("history/day1", { id: original });
+    const afterRename = await register("あき", []);
+    memory.write(path + "/" + afterRename + "/deletedAt", initialTime);
+    const afterDeletion = await register("あき", []);
+    expect(new Set([original, afterRename, afterDeletion]).size).toBe(3);
+    expect(memory.read(path + "/" + original + "/name")).toBe("改名");
+    expect(memory.read(path + "/" + afterRename + "/deletedAt")).toBe(initialTime);
+    expect(memory.read("history/day1/id")).toBe(original);
+    const [left, right] = await Promise.all([register("みどり", []), register("あお", [])]);
+    expect(left).not.toBe(right);
+  });
+});
+
 describe("キャストの月度管理", () => {
   it("体入時給の変更を拒否し、備考等の編集では旧単価と月別単価を維持する", async () => {
     await expect(saveCast({ ...trial, trialHourlyRate: 2600 }, user, "2026-09")).rejects.toThrow("共通フォームで変更できません");
@@ -84,13 +127,13 @@ describe("キャストの月度管理", () => {
     memory.write("users/test-op/role", role);
     const data = { ...trial, id: undefined, updatedAt: undefined, trialDate: "2026-09-09" };
     const staff = { name: "新規", status: "trial" as const, trialDate: data.trialDate, trialHourlyRate: 1500 };
-    const castSave = () => saveCast(data, user, "2026-09", data.trialDate);
+    const castSave = () => saveCast(data, user, "2026-09", data.trialDate, [trial.id]);
     const staffSave = () => saveStaff(staff, user, data.trialDate);
     if (role === "accounting") {
       await expect(castSave()).rejects.toThrow("権限");
       await expect(staffSave()).rejects.toThrow("権限");
       await expect(updateTrialDay("cast", trial, data.trialDate, 3000, "add", user)).rejects.toThrow("権限");
-      await expect(saveCast(data, user, "2026-09")).resolves.toBeTruthy();
+      await expect(saveCast(data, user, "2026-09", undefined, [trial.id])).resolves.toBeTruthy();
       await expect(saveStaff(staff, user)).resolves.toBeTruthy();
       return;
     }

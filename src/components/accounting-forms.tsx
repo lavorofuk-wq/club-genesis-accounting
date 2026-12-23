@@ -239,6 +239,12 @@ function MonthlyAccounting({ section, data, user, busy, run, onDirtyChange }: Pr
   const [month, setMonth] = useRecoverableState("accounting.monthly.month", currentMonth());
   const stored = data.adjustments.find((row) => row.month === month);
   const [adjustments, setAdjustments] = useRecoverableState<MonthlyAdjustmentDraft>("accounting.monthly.adjustments", () => blankAdjustments(month, stored));
+  // 画面遷移は親で破棄確認済み。対象月を保ち、遷移先の初回描画から保存済みの値だけを使う。
+  const [draftSection, setDraftSection] = useState(section);
+  if (draftSection !== section) {
+    setDraftSection(section);
+    setAdjustments(blankAdjustments(month, stored));
+  }
   const calculationAdjustments = useMemo(() => monthlyAdjustmentsForCalculation(adjustments), [adjustments]);
   const loadedAdjustments = useRef({ month, rows: data.adjustments, value: blankAdjustments(month, stored) });
   useEffect(() => {

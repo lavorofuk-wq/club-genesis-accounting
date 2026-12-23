@@ -12,9 +12,9 @@ import { dailyCastIntroducer } from "@/domain/cast-monthly";
 import { hasTrialDay, trialRateOnDate } from "@/domain/trial-days";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import type { ShopDay } from "@/domain/shop-data";
-import { shopRequest } from "@/lib/shop-client";
+import { shopRequest, ShopSubmissionUnconfirmed } from "@/lib/shop-client";
 import { STAFF_MONTHLY_RATES_START_MONTH, staffMonthlyRateForMonth } from "@/domain/staff-rates";
-import { calculateConfirmedCashFunding, cashFundingDraftContext, cashFundingIssues, recommendedPersonalRepayment, cashDayIssues, cashChangeImpacts, sameCashReconciliation, assertCashLedgerChange } from "@/domain/cash-funding";
+import { calculateConfirmedCashFunding, cashFundingDraftContext, cashFundingContextDifferences, cashFundingIssues, recommendedPersonalRepayment, cashDayIssues, cashChangeImpacts, sameCashReconciliation, assertCashLedgerChange } from "@/domain/cash-funding";
 import type { CashFundingContext, CashFundingInputs } from "@/domain/cash-funding";
 import { duplicateClosingForNewWorkflow, existingClosingSubmissionMessage } from "@/domain/daily-edit-source";
 import { projectDailyWorkAllowances } from "@/domain/daily-work-allowance-preview";
@@ -351,12 +351,22 @@ type ShopLookup = { workspace: AccountingWorkspaceData; pos: PosClosingV3 } & (
 );
 const shopDuplicate = "この営業日は登録済みです。差戻し中の場合は「差戻し」から再編集してください。それ以外の訂正は経理またはOPに依頼してください。";
 
+type ShopReceipt = Pick<DailyClosing, "id" | "businessDate" | "submissionId" | "checksum"> & {
+  receipt: string; expectedUpdatedAt?: string;
+};
+
+async function confirmShopReceipt(proof: ShopReceipt) {
+  const confirmed = await shopRequest<boolean>("submitReceipt", proof).catch(() => false);
+  if (confirmed !== true) throw new ShopSubmissionUnconfirmed();
+}
+
 function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial, onFinished, onDirtyChange, trialDrafts }: WorkflowProps & { trialDrafts?: ShopTrialDrafts }) {
   // 再編集対象とその入力を同じキーで復元し、別営業日の下書きを混在させない。
   const draftKey = shop ? shopDraftKey(initial) : `store.workflow.${initial?.id || "new"}`;
   const [stage, setStage] = useRecoverableState<Stage>(`${draftKey}.stage`, initial?.posSnapshot ? "details" : "json");
   const [pos, setPos] = useRecoverableState<PosClosingV3 | null>(`${draftKey}.pos`, initial?.posSnapshot || null);
   const [lookup, setLookup] = useState<ShopLookup | null>(null);
+  const [pendingReceipt, setPendingReceipt] = useState<ShopReceipt | null>(null);
   const current = shop && pos && lookup?.workspace === workspace && lookup.pos === pos ? lookup : null;
   const data = current?.day?.data ?? workspace;
   // 差戻し・下書き復元・体入保存後も、対象日と最新の権限に対応する候補だけを使う。
@@ -364,7 +374,10 @@ function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial
     if (!shop || !pos || current) return;
     let active = true;
     void readShopDay(pos, initial).then((day) => {
-      if (active) setLookup({ workspace, pos, day });
+      if (!active) return;
+      // 入力を再開した後に以前の送信の受領確認で新しい編集を消さない。
+      if (!day.duplicate) setPendingReceipt(null);
+      setLookup({ workspace, pos, day });
     }, (reason: unknown) => {
       if (active) setLookup({ workspace, pos, error: reason instanceof Error ? reason.message : "営業日の情報を取得できません。" });
     });
@@ -517,6 +530,7 @@ function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial
   };
 
   const resetDailyInputsForDifferentDate = () => {
+    setPendingReceipt(null);
     trialDrafts?.cast[1](null);
     trialDrafts?.staff[1](null);
     setSpecialCosts({});
@@ -718,7 +732,7 @@ function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial
     fundingError = "補充・会社入金・実際の返済額・開始未返済額を確認して入力してください。支払いや残高がない場合も0円を入力してください。";
   }
   const contextDifferences = draftContext && initial?.cash.funding
-    ? (Object.keys(draftContext) as Array<keyof CashFundingContext>).filter((key) => draftContext[key] !== initial.cash.funding![key]) : [];
+    ? cashFundingContextDifferences(draftContext, initial.cash.funding) : [];
   const previousCashChanged = current?.day?.previousCashChanged;
   if (previousCashChanged && !contextDifferences.includes("previousClosingCash")) contextDifferences.push("previousClosingCash");
   const contextKey = JSON.stringify({ date: pos?.businessDate, draftContext, recorded: initial?.cash.funding, previousCashChanged });
@@ -796,6 +810,27 @@ function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial
     setConfirmedCashKey("");
   });
 
+  const finishSubmission = () => {
+    // 新規作成は親のkeyが"new"のままで再マウントされないため、翌営業日へ入力を残さない。
+    resetDailyInputsForDifferentDate();
+    setMapping({});
+    setAllowInitialSnapshotMapping(false);
+    setLookup(null);
+    setPos(null);
+    setError("");
+    setStage("json");
+    onFinished(shop);
+  };
+
+  const recheckSubmission = async (proof: ShopReceipt) => {
+    let confirmed = false;
+    await run(async () => {
+      await confirmShopReceipt(proof);
+      confirmed = true;
+    }, `${proof.businessDate}のデータが経理へ送信済みであることを確認しました。`);
+    if (confirmed) finishSubmission();
+  };
+
   const submit = async () => {
     if (!pos || !cash || waitingForDay) return;
     if (workflowLock) return setError(workflowLock);
@@ -818,20 +853,22 @@ function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial
     let shopSubmitted = false;
     const saved = await run(async () => {
       if (!shop) return submitClosing(value, user, initial?.updatedAt);
-      await shopRequest("submit", { value, expectedUpdatedAt: initial?.updatedAt });
+      const { id, businessDate, submissionId, checksum } = value;
+      const expectedUpdatedAt = initial?.updatedAt, receipt = secureRandomUUID();
+      try {
+        await shopRequest("submit", { value, expectedUpdatedAt, receipt });
+      } catch (error) {
+        if (!(error instanceof ShopSubmissionUnconfirmed)) throw error;
+        // 自動再送は行わない。今回の操作と同時に保存された受領情報だけを照合する。
+        const proof = { id, businessDate, submissionId, checksum, expectedUpdatedAt, receipt };
+        setPendingReceipt(proof);
+        await confirmShopReceipt(proof);
+      }
       shopSubmitted = true;
     }, `${pos.businessDate}のデータを経理へ送信しました。`);
     // 送信後の一覧再読込が失敗しても、店舗には送信済み明細を残さない。
     if (saved || shopSubmitted) {
-      // 新規作成は親のkeyが"new"のままで再マウントされないため、翌営業日へ入力を残さない。
-      resetDailyInputsForDifferentDate();
-      setMapping({});
-      setAllowInitialSnapshotMapping(false);
-      setLookup(null);
-      setPos(null);
-      setError("");
-      setStage("json");
-      onFinished(shopSubmitted);
+      finishSubmission();
     } else if (shop) {
       // 通信失敗時には別端末の再送や状態変更も考慮し、再表示前に権限を再照合する。
       setLookup(null);
@@ -854,6 +891,7 @@ function DailyWorkflow({ data: workspace, shop = false, user, busy, run, initial
       {problem ? <>
         <p className="notice warn" role="alert">{problem}</p>
         <div className="actions">
+          {pendingReceipt && <button className="button" disabled={busy} onClick={() => void recheckSubmission(pendingReceipt)}>送信結果を再確認</button>}
           <button className="button secondary" disabled={busy} onClick={() => setLookup(null)}>営業日の情報を再取得</button>
           <button className="button secondary" disabled={busy} onClick={() => {
             if (!window.confirm("この営業日の未保存の入力を破棄して終了しますか？")) return;

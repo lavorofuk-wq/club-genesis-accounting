@@ -88,10 +88,13 @@ describe("common/accounting form recovery", () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  it("restores unsaved cash float instead of using the server's initial value", () => {
+  it.each([undefined, 190000, 200000])("つり銭の退避入力を保ち、変更元が異なるか不明な場合に再確認を求める（変更元 %s）", (base) => {
     drafts.set("common.cash.amount", 256000);
+    if (base !== undefined) drafts.set("common.cash.base", base);
     const markup = renderToStaticMarkup(createElement(CommonForms, { section: "cash", data, user, busy: false, run }));
     expect(markup).toContain('value="256000"');
+    expect(markup.includes("現在の設定額を確認しました")).toBe(base !== data.cashFloat);
+    expect(/<button[^>]*disabled[^>]*>保存<\/button>/.test(markup)).toBe(base !== data.cashFloat);
     expect(run).not.toHaveBeenCalled();
   });
 

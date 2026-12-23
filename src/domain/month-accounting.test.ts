@@ -1243,6 +1243,63 @@ describe("月次会計ドメイン", () => {
     expect(result.castRewards.map((row) => row.id).sort()).toEqual(["source-trial-only", "target-with-trial-only"]);
   });
 
+  it("同月入店後に在籍勤務がまだなくても、体入時の月額手当を引き継ぎ、確定した金額と旧IDの保存値を保つ", () => {
+    const trial = staff({ id: "trial", status: "trial", hiredAt: undefined, trialDate: "2026-09-02", trialHourlyRate: 1_500 });
+    const day = approvedClosing({
+      staffWork: [{ staffId: trial.id, name: trial.name, kind: "trial", startTime: "20:00", endTime: "00:00", hours: 4, hourlyRate: 1_500, dailyPayment: 6_000 }],
+      staffDailyPaymentTotal: 6_000,
+      cash: { cashSales: 0, cardSales: 0, totalSales: 0, cashFloat: 200_000, expenseAndPaymentTotal: 6_000,
+        expectedClosingCash: 194_000, cashProfit: -6_000, actualClosingCash: 194_000, difference: 0 },
+    });
+    const input = adjustments({ staffSalesAllowance: { trial: 5_000 }, staffBottleAllowance: { trial: 1_000 } });
+    const original = structuredClone(input);
+    const data = workspace({ staff: [trial], closings: [day], adjustments: [input] });
+    const before = calculateMonthlyAccounting(data, month, input);
+    const saved = buildMonthlySnapshot(month, 1, "a".repeat(64), input, before, [day], "op", "2026-10-01T00:00:00Z");
+    expect(before.staffPayroll).toMatchObject([{ id: trial.id, gross: 12_000, net: 6_000 }]);
+
+    const member = staff({ convertedFromTrialId: trial.id, hiredAt: "2026-09-04" });
+    data.staff = [{ ...trial, convertedToStaffId: member.id }, member];
+    const after = calculateMonthlyAccounting(data, month, input);
+    expect(after.staffPayroll).toMatchObject([{
+      id: member.id, hourly: 6_000, sales: 5_000, bottle: 1_000, gross: 12_000, daily: 6_000, net: 6_000,
+    }]);
+    expect(after.balance.staff).toBe(before.balance.staff);
+    expect(canFinalizeMonthlyAccounting(data, month, input, true).allowed).toBe(true);
+    expect(normalizeMonthlyAccountingSnapshot(saved, month, 1)?.staffPayroll).toEqual(before.staffPayroll);
+    const updated = buildMonthlySnapshot(month, 2, "b".repeat(64), input, after, [day], "op", "2026-10-02T00:00:00Z");
+    expect(normalizeMonthlyAccountingSnapshot(updated, month, 2)?.staffPayroll).toEqual(after.staffPayroll);
+    expect(input).toEqual(original);
+  });
+
+  it("翌月の入店先や同名の別人には体入月の手当を付け替えない", () => {
+    const member = staff({ convertedFromTrialId: "trial", hiredAt: "2026-10-02" });
+    const other = staff({ id: "other", name: member.name });
+    const day = approvedClosing({ staffWork: [
+      { staffId: "trial", name: member.name, kind: "trial", startTime: "20:00", endTime: "00:00", hours: 4, hourlyRate: 1_500, dailyPayment: 6_000 },
+      { staffId: other.id, name: other.name, kind: "regular", startTime: "20:00", endTime: "00:00", hours: 4, hourlyRate: 2_000, dailyPayment: 0 },
+    ] });
+    const input = adjustments({ staffSalesAllowance: { trial: 5_000 }, staffBottleAllowance: { other: 1_000 } });
+    expect(calculateStaffPayroll([day], input, [member, other], month)).toMatchObject([
+      { id: "trial", sales: 5_000, bottle: 0, net: 5_000 },
+      { id: other.id, sales: 0, bottle: 1_000, net: 9_000 },
+    ]);
+  });
+
+  it("同月入店後に在籍側で訂正した項目は0円でも優先し、未入力の手当だけ体入側から引き継ぐ", () => {
+    const member = staff({ convertedFromTrialId: "trial", hiredAt: "2026-09-03" });
+    const day = approvedClosing({ staffWork: [
+      { staffId: "trial", name: member.name, kind: "trial", startTime: "20:00", endTime: "00:00", hours: 4, hourlyRate: 1_500, dailyPayment: 6_000 },
+    ] });
+    const input = adjustments({ staffSalesAllowance: { trial: 5_000, [member.id]: 0 }, staffBottleAllowance: { trial: 1_000 } });
+    const payroll = () => calculateStaffPayroll([day], input, [member], month);
+    expect(payroll()).toMatchObject([{ id: member.id, sales: 0, bottle: 1_000, net: 1_000 }]);
+    input.staffBottleAllowance[member.id] = 750;
+    expect(payroll()).toMatchObject([{ id: member.id, sales: 0, bottle: 750, net: 750 }]);
+    input.staffBottleAllowance[member.id] = 0;
+    expect(payroll()).toMatchObject([{ id: member.id, sales: 0, bottle: 0, net: 0 }]);
+  });
+
   it("同月に体入から在籍化したスタッフを一人へ統合し体入日払いを控除する", () => {
     const activeStaff = staff({
       id: "active-staff",

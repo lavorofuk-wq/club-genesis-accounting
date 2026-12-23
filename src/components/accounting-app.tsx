@@ -555,7 +555,9 @@ export function AccountingApp() {
       if (!isCurrentActor()) return false;
       setNotice({
         kind: "error",
-        text: `処理できませんでした。${message(error)}`,
+        text: error instanceof Error && error.name === "ShopSubmissionUnconfirmed"
+          ? error.message
+          : `処理できませんでした。${message(error)}`,
       });
       return false;
     } finally {

@@ -6,6 +6,7 @@ import { castHasApprovedRegularWork, castHasApprovedWork, castIntroducerForDispl
 import type { CastRecord, DriverRecord, IntroducerFeeType, IntroducerRecord, LiquorRecord, StaffRecord, WorkspaceData } from "@/domain/gms";
 import { dayAfterIsoDate, rateForMonth } from "@/domain/gms";
 import { latestTrialDate, trialDates } from "@/domain/trial-days";
+import { trialNameIds } from "@/domain/trial-registration";
 import { trialHistory, type TrialPerson } from "./trial-history";
 import { monthlyRatesForSave } from "@/domain/master-pay-validation";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
@@ -232,13 +233,18 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
         delete value.hourlyRates;
         saved = await run(() => saveCast(value, user, editMonth), "月度の紹介者を更新しました。");
       } else if (sourceTrialId) saved = await run(() => convertTrialCast(sourceTrialId, { ...value, hiredAt: value.hiredAt || dateInMonth(editMonth), hourlyRates: { [editMonth]: rate } }, user, editMonth), "体入キャストを在籍登録しました。");
-      else saved = await run(() => saveCast({
-        ...value,
-        hourlyRates: value.status !== "trial"
-          ? monthlyRatesForSave(value.hourlyRates || {}, editMonth, rate, !value.id)
-          : value.hourlyRates || {},
-        trialHourlyRate: value.status === "trial" ? value.trialHourlyRate : undefined,
-      }, user, editMonth), value.id ? "キャストデータを更新しました。" : "キャストデータを登録しました。");
+      else {
+        const fields = {
+          ...value,
+          hourlyRates: value.status !== "trial"
+            ? monthlyRatesForSave(value.hourlyRates || {}, editMonth, rate, !value.id)
+            : value.hourlyRates || {},
+          trialHourlyRate: value.status === "trial" ? value.trialHourlyRate : undefined,
+        };
+        saved = await run(() => !value.id && value.status === "trial"
+          ? saveCast(fields, user, editMonth, undefined, trialNameIds(data.casts, value.name, value.trialDate || ""))
+          : saveCast(fields, user, editMonth), value.id ? "キャストデータを更新しました。" : "キャストデータを登録しました。");
+      }
       if (saved) {
         setEditing(null);
         if (editMonth !== month) setMonth(editMonth);
@@ -378,7 +384,9 @@ function HourlyStaffManager({ data, user, busy, run, onDirtyChange }: Props) {
       };
       const saved = sourceTrialId
         ? await run(() => convertTrialStaff(sourceTrialId, { ...value, hiredAt: row.hiredAt || today(), hourlyRate: rate }, user), "体入スタッフを在籍登録しました。")
-        : await run(() => saveStaff(value, user), row.id ? "スタッフを更新しました。" : "スタッフを登録しました。");
+        : await run(() => !row.id && row.status === "trial"
+          ? saveStaff(value, user, undefined, trialNameIds(data.staff, row.name, row.trialDate || ""))
+          : saveStaff(value, user), row.id ? "スタッフを更新しました。" : "スタッフを登録しました。");
       if (saved) setEditing(null);
     }}>
       <Field label="名前"><input className="input" required value={editing.name || ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field>
@@ -434,12 +442,25 @@ function LiquorManager({ data, user, busy, run, onDirtyChange }: Props) {
 
 function CashSetting({ data, user, busy, run, onDirtyChange }: Props) {
   const [amount, setAmount] = useRecoverableState("common.cash.amount", data.cashFloat);
+  const [base, setBase] = useRecoverableState<number | null>("common.cash.base", amount === data.cashFloat ? data.cashFloat : null);
   const loadedCashFloat = useRef(data.cashFloat);
   useEffect(() => {
     if (loadedCashFloat.current === data.cashFloat) return;
     loadedCashFloat.current = data.cashFloat;
     setAmount(data.cashFloat);
-  }, [data.cashFloat, setAmount]);
+    setBase(data.cashFloat);
+  }, [data.cashFloat, setAmount, setBase]);
   useCommonDirty(onDirtyChange, amount !== data.cashFloat);
-  return <Card title="現金照合設定" description="営業開始時につり銭として用意する金額です。"><div className="setting-row"><Field label="つり銭設定額"><MoneyInput value={amount} onChange={setAmount} /></Field><button className="button" disabled={busy || amount < 0} onClick={() => void run(() => saveCashFloat(amount, user), "つり銭金額を保存しました。")}>保存</button></div></Card>;
+  const stale = base !== data.cashFloat;
+  return <Card title="現金照合設定" description="営業開始時につり銭として用意する金額です。">
+    {stale && <div className="notice warn" role="alert">
+      復元した入力の変更元を確認できません。現在のつり銭設定額は{yen.format(data.cashFloat)}です。
+      <button className="button secondary mini" disabled={busy} onClick={() => setBase(data.cashFloat)}>現在の設定額を確認しました</button>
+    </div>}
+    <div className="setting-row">
+      <Field label="つり銭設定額"><MoneyInput value={amount} onChange={setAmount} /></Field>
+      <button className="button" disabled={busy || stale || amount === data.cashFloat || amount < 0 || !Number.isFinite(amount)}
+        onClick={() => { if (!stale && base !== null) void run(() => saveCashFloat(amount, user, base), "つり銭金額を保存しました。"); }}>保存</button>
+    </div>
+  </Card>;
 }

@@ -56,7 +56,7 @@ const operations: Record<string, () => Promise<unknown>> = {
   deleteIntroducer: () => repository.deleteIntroducer("introducer-1", updatedAt, [], user),
   saveLiquor: () => repository.saveLiquor({ name: "銘柄", kind: "champagneWine", salePrice: 35000, costPrice: 12500 }, user),
   deleteLiquor: () => repository.deleteLiquor("liquor-1", updatedAt, user),
-  saveCashFloat: () => repository.saveCashFloat(200000, user),
+  saveCashFloat: () => repository.saveCashFloat(210000, user, 200000),
   submitClosing: () => repository.submitClosing(closing, user, updatedAt),
   withdrawClosing: () => repository.withdrawClosing("closing-1", expected, user),
   deleteUnapprovedClosing: () => repository.deleteUnapprovedClosing("closing-1", expected, user),

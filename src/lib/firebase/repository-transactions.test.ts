@@ -64,7 +64,7 @@ vi.mock("./client", () => ({
 }));
 
 import {
-  approveClosing, returnClosing, saveCast, saveDriver, saveIntroducer, saveLiquor,
+  approveClosing, returnClosing, saveCast, saveDriver, saveIntroducer, saveLiquor, saveCashFloat,
   saveMonthlyAdjustments, saveStaff, withdrawClosing,
 } from "./repository";
 
@@ -112,6 +112,28 @@ beforeEach(() => {
 afterEach(() => {
   // 正常終了・業務エラーとも、明示的に開始した購読を残さない。
   expect(fakeDatabase.listeners.size).toBe(0);
+});
+
+describe("つり銭設定の保存", () => {
+  const path = "config/cashFloat";
+  it.each(["accounting", "op"])("%sで未設定からの変更、0円設定、競合を区別する", async (role) => {
+    fakeDatabase.server.set("users/test-op/role", role);
+    await saveCashFloat(230000, user, 200000);
+    await expect(saveCashFloat(200000, user, 200000)).rejects.toThrow("別の端末");
+    await expect(saveCashFloat(220000, user, 200000)).rejects.toThrow("別の端末");
+    expect(stored(path)).toBe(230000);
+    await saveCashFloat(0, user, 230000);
+    await expect(saveCashFloat(250000, user, 200000)).rejects.toThrow("別の端末");
+    await saveCashFloat(240000, user, 0);
+    expect(stored(path)).toBe(240000);
+  });
+  it("店舗権限と不正な入力額を拒否する", async () => {
+    store(path, 200000);
+    for (const amount of [NaN, -1, Infinity]) await expect(saveCashFloat(amount, user, 200000)).rejects.toThrow("設定額");
+    fakeDatabase.server.set("users/test-op/role", "shop");
+    await expect(saveCashFloat(230000, user, 200000)).rejects.toThrow("権限");
+    expect(stored(path)).toBe(200000);
+  });
 });
 
 describe("日次処理のコールドキャッシュ回帰", () => {
