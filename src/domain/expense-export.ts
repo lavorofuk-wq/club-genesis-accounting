@@ -4,6 +4,7 @@ import { consumptionTaxForSales, validateAccountingExpenseInputs, validateConsum
 import { requiresAccountingExpensesSnapshot, requiresCompleteCashFundingSnapshot, requiresConsumptionTaxRateSnapshot } from "./month-accounting";
 import { cashLedgerIssues } from "./cash-funding";
 import { employeePaymentsForExport } from "./employee-payment-export";
+import { validPaymentAdvisories } from "./entry-installments";
 
 export type ExpenseExportInput = {
   results: MonthlyAccountingResults;
@@ -276,12 +277,13 @@ export function validateExpenseExport({ results, closings, adjustments, month, s
     requireValue(row, "紹介者支払を読み込めません。");
     uniqueId(row.id, introducerIds, "紹介者支払");
     text(row.introducer, "紹介者名");
+    requireValue(validPaymentAdvisories(row), `${row.cast}の紹介者支払・顧問料の内訳が正しくありません。`);
     sameAmount(row.advisory, amount(row.attendanceAdvisory, "出勤顧問料") + amount(row.entryAdvisory, "入店顧問料"), "紹介者顧問料計");
     const salesFee = amount(row.salesFee, "紹介者の売上報酬");
     const grossFee = amount(row.grossFee, "紹介者の総支給額報酬");
     const adoptedFee = row.adopted === "総支給額10%" ? grossFee
       : row.adopted === "売上10%" || row.adopted === "酒代原価引き売上10%" ? salesFee
-        : row.adopted === "入店顧問料のみ" ? 0 : undefined;
+        : row.adopted === "入店顧問料のみ" || row.adopted === "紹介料発生なし" ? 0 : undefined;
     requireValue(adoptedFee !== undefined, "紹介者支払の採用報酬方式が正しくありません。");
     sameAmount(row.total, adoptedFee + row.advisory, "紹介者支払計");
     return sum + row.total;

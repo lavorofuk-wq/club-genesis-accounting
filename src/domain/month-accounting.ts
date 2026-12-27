@@ -1,3 +1,4 @@
+import { assertEntryInstallments, validPaymentAdvisories } from "./entry-installments";
 import {
   calculateCastRewards,
   calculateCastSalesReports,
@@ -77,6 +78,9 @@ export type IntroducerPaymentRow = {
   adopted: string;
   attendanceAdvisory: number;
   entryAdvisory: number;
+  attendanceAdvisoryEnabled?: boolean;
+  entryAdvisoryEnabled?: boolean;
+  entryInstallment?: { total: number; remaining: number; index: number; count: number };
   advisory: number;
   total: number;
 };
@@ -649,6 +653,7 @@ export function normalizeMonthlyAccountingSnapshot(
         - Number(item.transportFee) - Number(item.withholding);
   }));
   const introducerPaymentsValid = Boolean(introducerPayments?.every((item) => snapshotObject(item)
+    && validPaymentAdvisories(item)
     && ((item.introducerId === undefined && item.castId === undefined)
       || (snapshotString(item.introducerId) && snapshotString(item.castId)
         && item.id === `${item.introducerId}_${item.castId}`))
@@ -693,6 +698,7 @@ export function normalizeMonthlyAccountingSnapshot(
 }
 
 const validIntroducerFeeTypes = new Set<IntroducerFeeType>([
+  "none",
   "sales10",
   "netSales10",
   "gross10",
@@ -857,6 +863,9 @@ export function calculateStaffPayroll(
 }
 
 function paymentBasis(reward: CastReward | undefined, feeType: string) {
+  if (reward && feeType === "none") {
+    return { salesBase: 0, salesFee: 0, grossBase: 0, grossFee: 0, adopted: "紹介料発生なし", fee: 0 };
+  }
   if (!reward || !validIntroducerFeeTypes.has(feeType as IntroducerFeeType)) {
     return { salesBase: 0, salesFee: 0, grossBase: reward?.grossPay || 0, grossFee: 0, adopted: reward ? "報酬形態未設定" : "入店顧問料のみ", fee: 0 };
   }
@@ -920,7 +929,7 @@ export function introducerEntryEventConflicts(
   const castById = new Map(data.casts.map((cast) => [cast.id, cast]));
   return rewards.flatMap((reward): string[] => {
     const cast = castById.get(reward.id);
-    if (!cast?.convertedFromTrialId || reward.advisoryDays !== 0 || !cast.hiredAt?.startsWith(month)) return [];
+    if (!cast?.convertedFromTrialId || cast.entryInstallments || reward.advisoryDays !== 0 || !cast.hiredAt?.startsWith(month)) return [];
     if (castIntroducerOverrideForAccounting(cast.id, castById, month, introducerDeletionCommits) !== undefined) return [];
     const entry = storedEvents.find((event) => event.month === month && event.castId === cast.id);
     if (!entry || entry.amount === 0 || reward.introducer?.id === entry.introducerId) return [];
@@ -967,6 +976,19 @@ function deletionCommitForAliases(
     .at(-1);
 }
 
+/** 不正な分割記録からの推測・一括への振替はせず、該当月は警告して確定を止める。 */
+function installmentIssue(cast: CastRecord, month: string) {
+  const plan = cast.entryInstallments;
+  if (!plan || cast.entryCancelledAt) return;
+  const hireMonth = cast.hiredAt?.slice(0, 7) ?? "";
+  if (!plan.months?.[month] && !(Array.isArray(plan.order) && plan.order.includes(month)) && hireMonth !== month) return;
+  try {
+    assertEntryInstallments(plan, hireMonth);
+  } catch (error) {
+    return `${cast.name}（${month}月度）の${error instanceof Error ? error.message : "分割入店顧問料を確認してください。"}`;
+  }
+}
+
 export function calculateIntroducerPayments(
   rewards: CastReward[],
   data: WorkspaceData,
@@ -974,6 +996,7 @@ export function calculateIntroducerPayments(
   storedEvents: IntroducerEntryEvent[] = [],
   introducerMonthEvents: IntroducerMonthEvent[] = [],
   introducerDeletionCommits: IntroducerDeletionCommit[] = [],
+  issues?: string[],
 ): IntroducerPaymentRow[] {
   const entries = new Map<string, IntroducerEntryEvent>();
   fallbackEntryEvents(data, month).forEach((event) => entries.set(event.castId, event));
@@ -1003,7 +1026,7 @@ export function calculateIntroducerPayments(
       && castIntroducerOverrideForAccounting(cast.id, castById, month, introducerDeletionCommits))
       .map((cast) => cast.id),
   ]);
-  return [...castIds].flatMap((castId): IntroducerPaymentRow[] => {
+  const payments = [...castIds].flatMap((castId): IntroducerPaymentRow[] => {
     const reward = rewardByCast.get(castId);
     const entry = entries.get(castId);
     const monthEvent = monthEventForCast(castId, data, month, introducerMonthEvents);
@@ -1065,7 +1088,7 @@ export function calculateIntroducerPayments(
     // snapshotを月全体へ適用する。保存イベントは月内に日次が一度もない入店キャスト専用。
     // 明示した0円訂正は同じ紹介者の入店顧問料だけへ適用し、歩合・出勤顧問料は維持する。
     const cancelledEntryFee = monthlyIntroducer === undefined && entry?.amount === 0 && entry.introducerId === intro?.id;
-    const entryAdvisory = cancelledEntryFee ? 0 : intro
+    const entryAdvisory = cast?.entryInstallments || cancelledEntryFee ? 0 : intro
       ? (hiredThisMonth && sameIntroducerEntryWithoutRegularAttendance
         ? entry!.amount
         : hiredThisMonth && intro.entryAdvisoryEnabled !== false ? intro.entryAdvisoryFee || 0 : 0)
@@ -1086,12 +1109,51 @@ export function calculateIntroducerPayments(
       grossBase: basis.grossBase,
       grossFee: basis.grossFee,
       adopted: basis.adopted,
+      attendanceAdvisoryEnabled: Boolean(intro?.attendanceAdvisoryEnabled || attendanceAdvisory),
+      entryAdvisoryEnabled: !cast?.entryInstallments && Boolean(entryAdvisory || (hiredThisMonth && intro?.entryAdvisoryEnabled)),
       attendanceAdvisory,
       entryAdvisory,
       advisory,
       total: basis.fee + advisory,
     }];
-  }).sort((left, right) => left.introducer.localeCompare(right.introducer, "ja") || left.cast.localeCompare(right.cast, "ja"));
+  });
+  // 分割は勤務・日次スナップショットに依存しない。歩合と支払先が違う月は顧問料だけを別行へ載せる。
+  const byPayment = new Map(payments.map(row => [row.id, row]));
+  const payees = new Map(data.introducers.map(row => [row.id, row]));
+  for (const cast of castById.values()) {
+    const plan = cast.entryInstallments;
+    if (!plan || cast.entryCancelledAt) continue;
+    const issue = installmentIssue(cast, month);
+    if (issue) {
+      if (!issues) throw new Error(issue);
+      issues.push(issue);
+      continue;
+    }
+    const slot = plan.months?.[month];
+    if (!slot || slot.cancelled) continue;
+    // 削除された支払先の未確定分は失効。確定分は保存済みスナップショットを使用する。
+    const payee = payees.get(slot.introducerId);
+    if (!payee) continue;
+    const id = `${slot.introducerId}_${cast.id}`;
+    const payment: IntroducerPaymentRow = byPayment.get(id) ?? {
+      id, introducerId: slot.introducerId, introducer: payee.name, castId: cast.id, cast: cast.name,
+      feeType: slot.feeType, adopted: "入店顧問料のみ", honShimeiLiquorCost: 0,
+      salesBase: 0, salesFee: 0, grossBase: 0, grossFee: 0,
+      attendanceAdvisoryEnabled: false, attendanceAdvisory: 0, entryAdvisory: 0, advisory: 0, total: 0,
+    };
+    const index = plan.order.indexOf(month) + 1;
+    const remaining = plan.order.slice(index).reduce((sum, key) => {
+      const next = plan.months[key];
+      return next.cancelled || !payees.has(next.introducerId) ? sum : sum + next.amount;
+    }, 0);
+    payment.entryAdvisoryEnabled = true;
+    payment.entryInstallment = { total: plan.total, remaining, index, count: plan.order.length };
+    payment.entryAdvisory = slot.amount;
+    payment.advisory = payment.attendanceAdvisory + slot.amount;
+    payment.total += slot.amount;
+    if (!byPayment.has(id)) payments.push(payment);
+  }
+  return payments.sort((left, right) => left.introducer.localeCompare(right.introducer, "ja") || left.cast.localeCompare(right.cast, "ja"));
 }
 
 function staffPayrollInputWarnings(rows: DailyClosing[], staff: StaffRecord[], month: string) {
@@ -1470,7 +1532,8 @@ export function calculateMonthlyAccounting(
   const staffPayroll = calculateStaffPayroll(approved, adjustments, calculationData.staff, month);
   const employees = calculateEmployeePayments(approved, calculationData.staff, month, adjustments);
   const driverPayroll = calculateDriverPayroll(approved, adjustments.driverRemoteAllowance);
-  const introducerPayments = calculateIntroducerPayments(castRewards, calculationData, month, entryEvents, monthEvents, deletionCommits);
+  const installmentIssues: string[] = [];
+  const introducerPayments = calculateIntroducerPayments(castRewards, calculationData, month, entryEvents, monthEvents, deletionCommits, installmentIssues);
   const byCategory: Record<string, number> = {};
   approved.forEach((closing) => (closing.expenses ?? []).forEach((row) => {
     byCategory[row.category] = (byCategory[row.category] || 0) + row.amount;
@@ -1541,6 +1604,7 @@ export function calculateMonthlyAccounting(
     balance: { ...balanceWithoutProfit, totalCosts, profit: sales.total - totalCosts },
     cashFunding,
     warnings: [...new Set([
+      ...installmentIssues,
       ...beauty.issues,
       ...transport.issues,
       ...accountingExpenseIssues,
@@ -1656,6 +1720,7 @@ export function canFinalizeMonthlyAccounting(
     .filter(([, count]) => count > 1)
     .map(([businessDate]) => `${businessDate}の承認済み日次データが複数あります。重複データを差し戻してから確定してください。`);
   const integrityIssues = [
+    ...calculationData.casts.flatMap(cast => installmentIssue(cast, month) ?? []),
     ...castCalculationIssues,
     ...beauty.issues,
     ...transport.issues,

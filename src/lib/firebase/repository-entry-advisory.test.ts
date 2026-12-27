@@ -236,6 +236,77 @@ function existingNameClaimPath() {
   return "castNameClaims/" + Object.keys(memory.root.castNameClaims as Record<string, unknown>)[0]!;
 }
 
+describe("入店顧問料の分割登録", () => {
+  const split = { mode: "split" as const, total: 90000, amounts: [20000, 0, 70000] };
+  const register = () => saveCast({ ...activeRegistration, introducerId: intro.id,
+    entryAdvisoryFee: 999, entryPlanEdit: split }, user, "2026-09");
+
+  it("新規登録で一括額を除外し、保存済みの明細を書き換える直接入力を無視する", async () => {
+    const id = await register();
+    const cast = getCast(id);
+    expect(cast.entryAdvisoryFee).toBe(0);
+    expect(cast.monthlyIntroducers?.["2026-09"]).toMatchObject({ entryAdvisoryFee: 0 });
+    expect(memory.read(entryPath(id))).toBeNull();
+    expect(cast).not.toHaveProperty("entryPlanEdit");
+    expect(cast.entryInstallments?.months["2026-10"].amount).toBe(0);
+    await saveCast({ ...cast, note: "変更", entryInstallments: undefined }, user, "2026-09");
+    expect(getCast(id).entryInstallments).toEqual(cast.entryInstallments);
+    await expect(saveCast(cast, user, "2026-09")).rejects.toThrow("別の端末");
+  });
+
+  it("一括から変更する場合は旧イベントを同時に消し、一括へ戻すときだけ再作成する", async () => {
+    const active = await converted();
+    await saveCast({ ...active, entryPlanEdit: split }, user, "2026-09");
+    expect(memory.read(entryPath(active.id))).toBeNull();
+    const updated = getCast(active.id);
+    expect(updated.entryInstallments?.total).toBe(90000);
+    await saveCast({ ...updated, entryPlanEdit: { mode: "single" }, entryAdvisoryFee: 30000 }, user, "2026-09");
+    expect(getCast(active.id).entryInstallments).toBeUndefined();
+    expect(memory.read(entryPath(active.id))).toMatchObject({ amount: 30000 });
+  });
+
+  it("体入から入店した分割の後続月に確定処理があれば取消を止める", async () => {
+    const id = await convertTrialCast(trial.id, { ...trial, ...activeRegistration, entryPlanEdit: split }, user, "2026-09");
+    const cast = getCast(id);
+    expect(cast.entryInstallments?.total).toBe(90000);
+    expect(memory.read(entryPath(id))).toBeNull();
+    memory.write("accountingMonthStates/2026-10", { status: "closing" });
+    await expect(cancelCastConversion(id, cast.updatedAt, user)).rejects.toThrow("2026-10");
+    memory.write("accountingMonthStates/2026-10", { status: "open" });
+    await cancelCastConversion(id, cast.updatedAt, user);
+    expect(getCast(id).entryCancelledAt).toBeTruthy();
+  });
+
+  it("明示した月から支払先を変更し、紹介者の新規設定を無効にしても既存分割は残す", async () => {
+    const id = await register();
+    const next = { ...intro, id: "next", name: "紹介者B", feeType: "none" };
+    memory.write("introducers/next", next);
+    const payload = { ...getCast(id), introducerId: next.id };
+    await expect(saveCast(payload, user, "2026-10")).rejects.toThrow("処理方法");
+    await saveCast({ ...payload, entryPlanEdit: { mode: "split", action: "transfer" } }, user, "2026-10");
+    const cast = getCast(id);
+    expect(cast.entryInstallments?.months["2026-09"].introducerId).toBe(intro.id);
+    expect(cast.entryInstallments?.months["2026-11"].introducerId).toBe(next.id);
+    memory.write("introducers/next/entryAdvisoryEnabled", false);
+    const { introducerId: _, ...update } = cast;
+    await saveCast({ ...update, entryPlanEdit: { ...split, amounts: [20000, 35000, 35000] } }, user, "2026-10");
+    expect(getCast(id).entryInstallments?.months["2026-11"]).toMatchObject({ amount: 35000, introducerId: "next" });
+  });
+
+  it("退店月まで有効で、取消後は確定した回を復元しない", async () => {
+    const id = await register();
+    await departCast(id, "2026-09-20", getCast(id).updatedAt, user);
+    const cast = getCast(id);
+    expect(cast.entryInstallments?.months["2026-09"].cancelled).toBeUndefined();
+    expect(cast.entryInstallments?.months["2026-11"].cancelled).toBe("departed");
+    memory.write("accountingMonthStates/2026-10", { status: "closed" });
+    await restoreCast(id, cast.updatedAt, user);
+    const plan = getCast(id).entryInstallments!;
+    expect(plan.months["2026-10"].cancelled).toBe("departed");
+    expect(plan.months["2026-11"].cancelled).toBeUndefined();
+  });
+});
+
 describe("入店取消", () => {
   it("承認済み体入・未承認在籍の日次を保持したまま元の体入IDへ戻し、同名で入店し直せる", async () => {
     const active = await converted();

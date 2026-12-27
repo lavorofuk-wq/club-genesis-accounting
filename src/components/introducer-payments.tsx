@@ -8,14 +8,30 @@ import { Card, Table, yen } from "./ui";
 
 type Props = { rows: IntroducerPaymentRow[]; castRewards: CastReward[] };
 
+const hasCommission = (row: IntroducerPaymentRow) =>
+  row.feeType !== "none" && row.adopted !== "入店顧問料のみ" && row.adopted !== "紹介料発生なし";
+// 旧確定データには有無のフラグがないので、保存された当時の金額を表示する。
+const hasAttendance = (row: IntroducerPaymentRow) => row.attendanceAdvisoryEnabled ?? row.attendanceAdvisory !== 0;
+const hasEntry = (row: IntroducerPaymentRow) => Boolean(row.entryInstallment) || (row.entryAdvisoryEnabled ?? row.entryAdvisory !== 0);
+
 function CastPaymentDetails({ rows }: Pick<Props, "rows">) {
-  return <Table headers={["紹介者", "対象キャスト", "本指名酒代原価", "売上算定額", "売上10%", "総支給額", "総支給10%", "採用タイプ", "出勤顧問料", "入店顧問料", "支払合計"]}>
+  const commission = rows.some(hasCommission);
+  const attendance = rows.some(hasAttendance);
+  const entry = rows.some(hasEntry);
+  const basis = ["本指名酒代原価", "売上算定額", "売上10%", "総支給額", "総支給10%", "採用タイプ"];
+  return <Table headers={["紹介者", "対象キャスト", ...(commission ? basis : []),
+    ...(attendance ? ["出勤顧問料"] : []), ...(entry ? ["入店顧問料"] : []), "支払合計"]}>
     {rows.map((row, index) => <tr key={`${row.id}:${index}`}>
       <td>{row.introducer}</td><td>{row.cast}</td>
-      <td>{yen.format(row.honShimeiLiquorCost)}</td><td>{yen.format(Math.trunc(row.salesBase) || 0)}</td>
-      <td>{yen.format(row.salesFee)}</td><td>{yen.format(row.grossBase)}</td>
-      <td>{yen.format(row.grossFee)}</td><td>{row.adopted}</td>
-      <td>{yen.format(row.attendanceAdvisory)}</td><td>{yen.format(row.entryAdvisory)}</td>
+      {commission && (hasCommission(row) ? <>
+        <td>{yen.format(row.honShimeiLiquorCost)}</td><td>{yen.format(Math.trunc(row.salesBase) || 0)}</td>
+        <td>{yen.format(row.salesFee)}</td><td>{yen.format(row.grossBase)}</td>
+        <td>{yen.format(row.grossFee)}</td><td>{row.adopted}</td>
+      </> : <td colSpan={basis.length}>—</td>)}
+      {attendance && <td>{hasAttendance(row) ? yen.format(row.attendanceAdvisory) : "—"}</td>}
+      {entry && <td>{hasEntry(row) ? yen.format(row.entryAdvisory) : "—"}
+        {row.entryInstallment && <><br /><small>残り {yen.format(row.entryInstallment.remaining)}（{row.entryInstallment.index}回目／全{row.entryInstallment.count}回）</small></>}
+      </td>}
       <td><strong>{yen.format(row.total)}</strong></td>
     </tr>)}
   </Table>;

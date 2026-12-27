@@ -294,6 +294,29 @@ describe("収支帳票の月次突合", () => {
     expect(() => buildBalanceExportReport(data)).toThrow("日別時給内訳がありません");
   });
 
+  it.each([0, 30001])("歩合なし・当月分割額%s円は月次行と現金残高へ一度だけ反映する", async (amount) => {
+    const data = fullInput();
+    const { balance, introducerPayments } = data.results;
+    const original = balance.introducer;
+    Object.assign(introducerPayments[0], {
+      feeType: "none", salesFee: 0, grossFee: 0, adopted: "紹介料発生なし",
+      attendanceAdvisoryEnabled: false, attendanceAdvisory: 0, entryAdvisoryEnabled: true, entryAdvisory: amount,
+      entryInstallment: { total: 100000, remaining: 100000 - amount, index: 1, count: 3 },
+      advisory: amount, total: amount,
+    });
+    balance.introducer = amount;
+    balance.totalCosts += amount - original;
+    balance.profit -= amount - original;
+    const report = buildBalanceExportReport(data);
+    expect(report.monthlyExpenses.introducerPayment).toBe(amount);
+    expect(report.days.map((day) => day.introducerPayment)).toEqual([0, 0]);
+    const { createMonthlyBalanceWorkbook } = await import("../lib/xlsx/balance");
+    const sheet = createMonthlyBalanceWorkbook(data, "未確定").worksheets[0];
+    expect(sheet.getCell("S35").result).toBe(amount);
+    expect(sheet.getCell("M38").result).toBe(data.results.sales.cash - balance.totalCosts + report.castTransport
+      + report.cardFee + (report.cashFunding?.netCashMovement ?? 0));
+  });
+
   it("月額費用・紹介者支払を月次経費行へ分離し、派遣支払と給与の日別配賦を維持する", () => {
     const data = fullInput();
     const before = structuredClone(data);

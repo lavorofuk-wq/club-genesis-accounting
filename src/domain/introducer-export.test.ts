@@ -2,7 +2,7 @@ import { removeNewExpensesForLegacy } from "./legacy-expense-fixture.test-helper
 import { describe, expect, it } from "vitest";
 import { legacyBottleSourceKey, type CastReward, type CastSalesDay, type CastSalesReport, type DailyCast,
   type DailyClosing, type IntroducerFeeType, type MonthlyAdjustments, type WorkspaceData } from "./gms";
-import { buildMonthlySnapshot, calculateMonthlyAccounting, normalizeMonthlyAccountingSnapshot,
+import { buildMonthlySnapshot, calculateMonthlyAccounting, canFinalizeMonthlyAccounting, normalizeMonthlyAccountingSnapshot,
   type IntroducerPaymentRow } from "./month-accounting";
 import { calculateCashFunding, cashFundingContext } from "./cash-funding";
 import { buildIntroducerExport, type IntroducerExportResults } from "./introducer-export";
@@ -54,6 +54,40 @@ function freeze<T>(value: T): T {
 }
 
 describe("紹介者支払明細の月次結果転記", () => {
+  it("歩合と分割の支払先が別のとき、顧問料の支払先へキャストの売上・給与を渡さない", () => {
+    const input = fixture("higherSalesGross10");
+    const current = input.introducerPayments[0];
+    Object.assign(current, { attendanceAdvisoryEnabled: false, entryAdvisoryEnabled: false,
+      attendanceAdvisory: 0, entryAdvisory: 0, advisory: 0, total: 3000 });
+    input.introducerPayments.push({
+      ...current, id: "intro_2_cast_1", introducerId: "intro_2", introducer: "入店時の紹介者",
+      adopted: "入店顧問料のみ", grossBase: 0, grossFee: 0, salesBase: 0, salesFee: 0, honShimeiLiquorCost: 0,
+      entryAdvisoryEnabled: true, entryAdvisory: 30001, advisory: 30001, total: 30001,
+      entryInstallment: { total: 100000, remaining: 69999, index: 1, count: 3 },
+    });
+    input.balance.introducer = 33001;
+    const { sheets } = buildIntroducerExport(freeze(input), month);
+    expect(sheets).toHaveLength(2);
+    expect(sheets.find((sheet) => sheet.name === current.introducer)?.casts[0]).toMatchObject({
+      layout: "comparison", total: 3000, advisoryDetails: {}, salesTotal: 30000, grossFee: 200,
+    });
+    expect(sheets.find((sheet) => sheet.name === "入店時の紹介者")?.casts).toEqual([{
+      name: current.cast, layout: "advisory", adopted: "入店顧問料のみ", attendanceDays: 0, advisory: 30001, total: 30001,
+      advisoryDetails: { entry: 30001, installment: { remaining: 69999, index: 1, count: 3 } },
+    }]);
+  });
+
+  it.each([
+    { index: 1, count: 7, remaining: 0 }, { index: 0, count: 2, remaining: 0 },
+    { index: 1, count: 2, remaining: 501 }, { index: 2, count: 2, remaining: 1 },
+    { index: 1, count: 2, remaining: 0.5 },
+  ])("分割の不整合を検出して誤った残額や回数の出力を止める %o", (detail) => {
+    const input = fixture();
+    input.introducerPayments[0].entryAdvisoryEnabled = true;
+    input.introducerPayments[0].entryInstallment = { total: 1000, ...detail };
+    expect(() => first(input)).toThrow("顧問料");
+  });
+
   it.each([
     ["gross10", "gross"], ["sales10", "sales"], ["netSales10", "sales"],
     ["higherSalesGross10", "comparison"], ["higherNetSalesGross10", "comparison"],
@@ -268,6 +302,99 @@ describe("実際の月次計算・確定snapshotから紹介者明細への結�
     }
     return { data, adjustment, addClosing };
   }
+
+  it.each([["none", 0], ["sales10", 2000]] as const)("同一支払先で%s・出勤顧問料・分割を重複なく合算し、旧日次の一括分を除外", (feeType, commission) => {
+    const { data, adjustment, addClosing } = source();
+    const intro = data.introducers[0];
+    intro.feeType = feeType;
+    const slot = { introducerId: intro.id, introducerName: intro.name, feeType };
+    const member = data.casts[1];
+    member.entryAdvisoryFee = 0;
+    member.entryInstallments = { total: 50000, order: [month, "2026-10"], months: {
+      [month]: { ...slot, amount: 30000 }, "2026-10": { ...slot, amount: 20000 },
+    } };
+    addClosing(`${month}-02`, "regular", 200, feeType);
+    const results = calculateMonthlyAccounting(data, month, adjustment);
+    expect(results.warnings).toEqual([]);
+    expect(results.introducerPayments).toHaveLength(1);
+    expect(results.introducerPayments[0]).toMatchObject({ salesFee: commission, entryAdvisory: 30000,
+      attendanceAdvisory: 500, total: 30500 + commission, entryInstallment: { index: 1, count: 2, remaining: 20000 } });
+    expect(results.balance.introducer).toBe(30500 + commission);
+    expect(buildIntroducerExport(results, month).sheets[0].casts[0]).toMatchObject({
+      layout: commission ? "sales" : "advisory", total: 30500 + commission, advisoryDetails: { attendance: 500, entry: 30000 },
+    });
+    data.introducers = [];
+    expect(calculateMonthlyAccounting(data, "2026-10", { ...adjustment, month: "2026-10" }).balance.introducer).toBe(0);
+  });
+
+  it("分割データに不整合がある月は対象者を知らせ、月次確定を止める", () => {
+    const { data, adjustment } = source();
+    const member = data.casts[1];
+    member.entryInstallments = { total: 10, order: [month, "2026-10"], months: {} };
+    const result = calculateMonthlyAccounting(data, month, adjustment);
+    expect(result.warnings.some(issue => issue.includes(member.name) && issue.includes("分割"))).toBe(true);
+    expect(result.balance.introducer).toBe(0);
+    const check = canFinalizeMonthlyAccounting(data, month, adjustment, true);
+    expect(check.allowed).toBe(false);
+    expect(check.integrityIssues).toEqual(expect.arrayContaining([expect.stringContaining(member.name)]));
+  });
+
+  it("12月から翌2月まで出勤なしでも、各月の確定結果だけで分割0円回を含む明細を再現する", () => {
+    const { data, adjustment } = source();
+    const intro = data.introducers[0];
+    intro.feeType = "none";
+    const order = ["2026-12", "2027-01", "2027-02"];
+    const amounts = [30001, 0, 69999];
+    const months = Object.fromEntries(order.map((key, index) => [key, { amount: amounts[index], introducerId: intro.id,
+      introducerName: intro.name, feeType: intro.feeType }]));
+    data.casts = [{ ...data.casts[1], convertedFromTrialId: undefined, hiredAt: "2026-12-01", entryAdvisoryFee: 0,
+      entryInstallments: { total: 100000, order, months } }];
+    for (const [i, key] of order.entries()) {
+      const adjustments = { ...adjustment, month: key };
+      const results = calculateMonthlyAccounting(data, key, adjustments);
+      expect(results.warnings).toEqual([]);
+      expect(results.balance.introducer).toBe(amounts[i]);
+      const snapshot = buildMonthlySnapshot(key, 1, "a".repeat(64), adjustments, results, [], "test-user", `${key}-28T12:00:00Z`);
+      const restored = normalizeMonthlyAccountingSnapshot(JSON.parse(JSON.stringify(snapshot)), key, 1);
+      expect(restored).toBeDefined();
+      const report = buildIntroducerExport(restored!, key);
+      expect(report).toEqual(buildIntroducerExport(results, key));
+      expect(report.sheets[0].casts).toEqual([expect.objectContaining({
+        layout: "advisory", total: amounts[i], advisoryDetails: { entry: amounts[i],
+          installment: { remaining: i === 2 ? 0 : 69999, index: i + 1, count: 3 } },
+      })]);
+    }
+  });
+
+  it("歩合支払先変更後も当初の支払先に分割分だけを載せ、取消分は残額と翌月明細から除く", () => {
+    const { data, adjustment, addClosing } = source();
+    const previous = { ...data.introducers[0], id: "previous", name: "紹介者B", feeType: "none" as const };
+    data.introducers.push(previous);
+    const slot = { introducerId: previous.id, introducerName: previous.name, feeType: previous.feeType };
+    data.casts[1].entryAdvisoryFee = 0;
+    data.casts[1].entryInstallments = { total: 100000, order: [month, "2026-10"], months: {
+      [month]: { ...slot, amount: 30001 }, "2026-10": { ...slot, amount: 69999, cancelled: "manual" },
+    } };
+    addClosing(`${month}-02`, "regular", 200, "sales10");
+    const results = calculateMonthlyAccounting(data, month, adjustment);
+    expect(results.warnings).toEqual([]);
+    expect(results.balance.introducer).toBe(32501);
+    const snapshot = buildMonthlySnapshot(month, 1, "d".repeat(64), adjustment, results, data.closings,
+      "test-user", `${month}-30T12:00:00Z`);
+    const restored = normalizeMonthlyAccountingSnapshot(JSON.parse(JSON.stringify(snapshot)), month, 1);
+    expect(restored).toBeDefined();
+    const report = buildIntroducerExport(restored!, month);
+    expect(report.sheets).toMatchObject([
+      { name: "紹介者A", total: 2500, casts: [{ layout: "sales", salesFee: 2000, advisoryDetails: { attendance: 500 } }] },
+      { name: "紹介者B", total: 30001, casts: [{ layout: "advisory", advisoryDetails: { entry: 30001,
+        installment: { remaining: 0, index: 1, count: 2 } } }] },
+    ]);
+    expect(report.sheets[0].casts[0].advisoryDetails).not.toHaveProperty("entry");
+    expect(report.sheets[1].casts[0].advisoryDetails).not.toHaveProperty("attendance");
+    const next = calculateMonthlyAccounting(data, "2026-10", { ...adjustment, month: "2026-10", legacyBottleClassifications: {} });
+    expect(next.introducerPayments).toEqual([]);
+    expect(next.balance.introducer).toBe(0);
+  });
 
   it("体入→在籍の日別を統合し、営業日でなく最終保存条件を全月へ適用した実計算とsnapshotを出力できる", () => {
     const { data, adjustment, addClosing } = source();

@@ -1,6 +1,7 @@
 import type { CastReward, CastSalesReport, IntroducerFeeType } from "./gms";
 import { additionalCastAmounts } from "./cast-input-export";
 import { groupIntroducerPayments } from "./expense-export";
+import { validPaymentAdvisories } from "./entry-installments";
 import type { IntroducerPaymentRow, MonthlyAccountingResults } from "./month-accounting";
 
 export type IntroducerExportResults = Pick<MonthlyAccountingResults,
@@ -27,12 +28,18 @@ type SalesDetail = {
 type CastDetail = {
   name: string;
   attendanceDays: number;
-  adopted: "売上10%" | "総支給額10%" | "入店顧問料のみ";
+  adopted: "売上10%" | "総支給額10%" | "入店顧問料のみ" | "紹介料発生なし";
   advisory: number;
+  advisoryDetails?: {
+    attendance?: number;
+    entry?: number;
+    installment?: Pick<NonNullable<IntroducerPaymentRow["entryInstallment"]>, "remaining" | "index" | "count">;
+  };
   total: number;
 };
 
 export type IntroducerExportCast = CastDetail & (
+  | { layout: "advisory" }
   | { layout: "gross"; remuneration: IntroducerExportRemuneration; grossFee: number }
   | ({ layout: "sales" } & SalesDetail)
   | ({ layout: "comparison"; remuneration: IntroducerExportRemuneration; grossFee: number } & SalesDetail)
@@ -85,8 +92,20 @@ function index<T extends { id: string }>(source: T[], label: string): Map<string
   return indexed;
 }
 
-const feeTypes = new Set<IntroducerFeeType>(["sales10", "netSales10", "gross10", "higherSalesGross10", "higherNetSalesGross10"]);
+const feeTypes = new Set<IntroducerFeeType>(["sales10", "netSales10", "gross10", "higherSalesGross10", "higherNetSalesGross10", "none"]);
 const isNet = (feeType: IntroducerFeeType) => feeType === "netSales10" || feeType === "higherNetSalesGross10";
+
+function advisoryDetails(payment: IntroducerPaymentRow): CastDetail["advisoryDetails"] {
+  const plan = payment.entryInstallment;
+  // 有効フラグのない旧確定行では当時の選択を推測せず、従来の合算欄を維持する。
+  if (payment.attendanceAdvisoryEnabled === undefined && payment.entryAdvisoryEnabled === undefined
+    && !plan && payment.feeType !== "none") return undefined;
+  const details: NonNullable<CastDetail["advisoryDetails"]> = {};
+  if (payment.attendanceAdvisoryEnabled || payment.attendanceAdvisory > 0) details.attendance = payment.attendanceAdvisory;
+  if (payment.entryAdvisoryEnabled || payment.entryAdvisory > 0 || plan) details.entry = payment.entryAdvisory;
+  if (plan) details.installment = { remaining: plan.remaining, index: plan.index, count: plan.count };
+  return details;
+}
 
 function remuneration(reward: CastReward | undefined, label: string): IntroducerExportRemuneration {
   if (!reward) return { baseLabel: "基本給 計", basePay: 0, backs: 0, allowance: 0, grossPay: 0, deductions: 0, withholding: 0, netPay: 0 };
@@ -179,6 +198,15 @@ export function buildIntroducerExport(results: IntroducerExportResults, month: s
       amount(payment[key], `${payment.cast}の紹介者支払内訳`);
     }
     same(payment.advisory, payment.attendanceAdvisory + payment.entryAdvisory, `${payment.cast}の顧問料合計`);
+    requireValue(validPaymentAdvisories(payment), `${payment.cast}の紹介者支払・顧問料の内訳が正しくありません。`);
+    const details = advisoryDetails(payment);
+    const base = { name: payment.cast, advisory: payment.advisory, total: payment.total,
+      ...(details ? { advisoryDetails: details } : {}) };
+    if (payment.adopted === "紹介料発生なし" || (payment.adopted === "入店顧問料のみ" && details)) {
+      // 同じキャストの歩合が別の紹介者に発生していても、顧問料だけの支払先へ売上や給与を転記しない。
+      same(payment.total, payment.advisory, `${payment.cast}の紹介者支払合計`);
+      return { ...base, attendanceDays: 0, adopted: payment.adopted, layout: "advisory" };
+    }
     const attendanceDays = reward ? count(reward.days, `${payment.cast}の出勤日数`) : 0;
     const salesLabel = isNet(feeType) ? "酒代原価引き売上10%" : "売上10%";
     let adopted: IntroducerExportCast["adopted"];
@@ -200,7 +228,7 @@ export function buildIntroducerExport(results: IntroducerExportResults, month: s
     }
     const selectedFee = adopted === "入店顧問料のみ" ? 0 : adopted === "売上10%" ? payment.salesFee : payment.grossFee;
     same(payment.total, selectedFee + payment.advisory, `${payment.cast}の紹介者支払合計`);
-    const common: CastDetail = { name: payment.cast, attendanceDays, adopted, advisory: payment.advisory, total: payment.total };
+    const common: CastDetail = { ...base, attendanceDays, adopted };
     if (feeType === "gross10") return { ...common, layout: "gross", remuneration: remuneration(reward, payment.cast), grossFee: payment.grossFee };
     const sales = dailySales(report, reward, payment, feeType, month);
     if (feeType === "sales10" || feeType === "netSales10") return { ...common, layout: "sales", ...sales };

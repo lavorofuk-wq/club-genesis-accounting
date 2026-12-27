@@ -1,5 +1,6 @@
 import type { TransportSettings, TransportMonth } from "./transport";
 import type { BeautyMonth } from "./beauty-allowance";
+import type { EntryInstallments } from "./entry-installments";
 import { normalizeAccountingExpenseInputs, validateConsumptionTaxRate } from "./accounting-expenses";
 import { cashFundingIssues } from "./cash-funding";
 import type { CashFunding } from "./cash-funding";
@@ -48,6 +49,7 @@ export type CastRecord = {
   monthlyIntroducers?: Record<string, NonNullable<DailyCast["introducer"]> | false>;
   attendanceAdvisoryFee?: number;
   entryAdvisoryFee?: number;
+  entryInstallments?: EntryInstallments;
   convertedFromTrialId?: string;
   convertedToCastId?: string;
   entryCancelledAt?: string;
@@ -135,6 +137,7 @@ export type DriverRecord = {
 };
 
 export type IntroducerFeeType =
+  | "none"
   | "sales10"
   | "netSales10"
   | "gross10"

@@ -72,6 +72,98 @@ async function reload(input: IntroducerExportResults, targetMonth = month) {
 }
 
 describe("紹介者支払明細XLSX", () => {
+  it("紹介料なしの月は選択済みの顧問料だけを表示し、分割当月額だけを合計する", async () => {
+    const input = fixture("none");
+    Object.assign(input.introducerPayments[0], {
+      adopted: "紹介料発生なし", salesFee: 0, grossFee: 0, attendanceAdvisoryEnabled: false, attendanceAdvisory: 0,
+      entryAdvisoryEnabled: true, entryAdvisory: 30000, advisory: 30000, total: 30000,
+      entryInstallment: { total: 100000, remaining: 70000, index: 1, count: 3 },
+    });
+    input.balance.introducer = 30000;
+    const { book, allXml } = await reload(input);
+    const sheet = book.worksheets[0];
+    expect(sheet.getCell("H1").value).toBe(30000);
+    expect(sheet.getCell("A4").value).toBe("入店顧問料");
+    expect(sheet.getCell("B4").value).toBe(30000);
+    expect(sheet.getCell("B4").numFmt).toBe('"¥"#,##0');
+    expect(sheet.getCell("A5").value).toBe("残り ¥70,000（1回目／全3回）");
+    expect(sheet.getCell("A5").alignment.shrinkToFit).toBe(true);
+    expect(sheet.getCell("B6").value).toBe(30000);
+    expect(allXml).not.toMatch(/出勤顧問料|総支給額|基本給|売上10%|本指売上計|源泉所得税/);
+  });
+
+  it("出勤なし・分割0円の回も当月0円と残額・回数がわかる", async () => {
+    const input = fixture("netSales10");
+    input.castRewards = [];
+    input.castSalesReports = [];
+    Object.assign(input.introducerPayments[0], {
+      adopted: "入店顧問料のみ", salesBase: 0, salesFee: 0, grossBase: 0, grossFee: 0, honShimeiLiquorCost: 0,
+      attendanceAdvisoryEnabled: false, attendanceAdvisory: 0, entryAdvisoryEnabled: true,
+      entryAdvisory: 0, advisory: 0, total: 0, entryInstallment: { total: 100000, remaining: 70000, index: 2, count: 3 },
+    });
+    input.balance.introducer = 0;
+    const { book } = await reload(input, "2027-01");
+    const sheet = book.worksheets[0];
+    expect(sheet.getCell("A1").value).toBe("2027年 1月");
+    expect(sheet.getCell("H1").value).toBe(0);
+    expect(sheet.getCell("B4").value).toBe(0);
+    expect(sheet.getCell("A5").value).toBe("残り ¥70,000（2回目／全3回）");
+    expect(sheet.getCell("B6").value).toBe(0);
+  });
+
+  it("入店顧問料のない契約では出勤顧問料だけを表示し、未選択の項目を省略する", async () => {
+    const input = fixture("sales10");
+    Object.assign(input.introducerPayments[0], { attendanceAdvisoryEnabled: true, entryAdvisoryEnabled: false,
+      entryAdvisory: 0, advisory: 100, total: 3100 });
+    input.balance.introducer = 3100;
+    const { book, allXml } = await reload(input);
+    const sheet = book.worksheets[0];
+    expect(sheet.getCell("A39").value).toBe("出勤顧問料");
+    expect(sheet.getCell("C39").value).toBe(100);
+    expect(sheet.getCell("C40").value).toBe(3100);
+    expect(allXml).not.toMatch(/入店顧問料|残り|回目/);
+  });
+
+  it("比較型の両側で選択済みの顧問料と分割最終回を表示し、支払合計は一度だけ計上する", async () => {
+    const input = fixture("higherNetSalesGross10");
+    Object.assign(input.introducerPayments[0], {
+      attendanceAdvisoryEnabled: true, entryAdvisoryEnabled: true,
+      entryInstallment: { total: 100000, remaining: 0, index: 3, count: 3 },
+    });
+    const { book } = await reload(input);
+    const sheet = book.worksheets[0];
+    expect(sheet.getCell("K1").value).toBe(2900);
+    for (const [label, amount] of [["A", "C"], ["E", "F"]]) {
+      expect(sheet.getCell(`${label}39`).value).toBe("出勤顧問料");
+      expect(sheet.getCell(`${amount}39`).value).toBe(100);
+      expect(sheet.getCell(`${label}40`).value).toBe("入店顧問料");
+      expect(sheet.getCell(`${amount}40`).value).toBe(500);
+      expect(sheet.getCell(`${label}41`).value).toBe("残り ¥0（3回目／全3回）");
+    }
+    expect(sheet.getCell("C42").value).toBe(2900);
+    expect(sheet.getCell("F42").value).toBe(800);
+    expect(sheet.pageSetup.printArea).toBe("A1:N42");
+    expect(sheet.pageSetup.paperSize).toBe(13);
+  });
+
+  it("総支給額型で顧問料が増えても次のキャストや次ページの明細に重ならない", async () => {
+    const input = batch(Array(7).fill("gross10"));
+    for (const row of input.introducerPayments) {
+      row.attendanceAdvisoryEnabled = true;
+      row.entryAdvisoryEnabled = true;
+      row.entryInstallment = { total: 100000, remaining: 99500, index: 1, count: 3 };
+    }
+    const { book } = await reload(input);
+    const sheet = book.worksheets[0];
+    expect(sheet.getCell("B17").value).toBe(800);
+    expect(sheet.getCell("A19").value).toBe("架空キャスト甲");
+    expect(sheet.getCell("B33").value).toBe(800);
+    expect(sheet.getCell("H35").value).toBe(5600);
+    expect(sheet.getCell("A37").value).toBe("架空キャスト甲");
+    expect(sheet.getCell("B51").value).toBe(800);
+    expect(sheet.pageSetup.printArea).toBe("A1:I67");
+  });
+
   it.each([
     ["gross10", "gross"], ["sales10", "sales"], ["netSales10", "sales"],
     ["higherSalesGross10", "comparison"], ["higherNetSalesGross10", "comparison"],

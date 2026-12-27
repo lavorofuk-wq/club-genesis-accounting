@@ -5,6 +5,8 @@ import type { User } from "firebase/auth";
 import { castHasApprovedRegularWork, castHasApprovedWork, castIntroducerForDisplay, castIntroducerOverrideForMonth, castSharedIntroducerMemberForMonth, castStatusForMonth, castTrialRateForMonth } from "@/domain/cast-monthly";
 import type { CastRecord, DriverRecord, IntroducerFeeType, IntroducerRecord, LiquorRecord, StaffRecord, WorkspaceData } from "@/domain/gms";
 import { dayAfterIsoDate, rateForMonth } from "@/domain/gms";
+import { linkedInstallmentCasts } from "@/domain/entry-installments";
+import { EntryInstallmentForm, entryEditor, installmentCancellation, type EntryDraft } from "./entry-installment-form";
 import { latestTrialDate, trialDates } from "@/domain/trial-days";
 import { trialNameIds } from "@/domain/trial-registration";
 import { trialHistory, type TrialPerson } from "./trial-history";
@@ -58,6 +60,8 @@ function castEntryCancellationReason(cast: CastRecord, trialMonth: string | unde
   if (!trialMonth) return "元の体入キャストを確認できないため入店取消できません。";
   if (castHasApprovedRegularWork(data.closings, cast.id)) return "承認済みの在籍勤務があるため入店取消できません。";
   const hireMonth = cast.hiredAt?.slice(0, 7);
+  const fixed = data.monthStates?.find(row => cast.entryInstallments?.order.includes(row.month) && row.status !== "open");
+  if (fixed) return `${fixed.month}月度の入店顧問料が確定処理中または確定済みのため入店取消できません。`;
   const state = data.monthStates?.find((row) => row.month === hireMonth);
   if (state?.status === "closing") return `${hireMonth}月度の月次確定処理が完了するまで入店取消できません。`;
   if (state?.status === "closed") return `入店取消するには${hireMonth}月度の月次確定を解除してください。`;
@@ -96,6 +100,7 @@ function TrialCells({ person, data, user, busy, run }: Pick<Props, "data" | "use
 function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
   const [tab, setTab] = useRecoverableState<CastRecord["status"]>("common.casts.tab", "active");
   const [editing, setEditing] = useRecoverableState<Partial<CastRecord> | null>("common.casts.editing", null);
+  const [entryDraft, setEntryDraft] = useRecoverableState<EntryDraft | null>("common.casts.entryDraft", null);
   const [sourceTrialId, setSourceTrialId] = useRecoverableState("common.casts.sourceTrialId", "");
   const [introducerOnly, setIntroducerOnly] = useRecoverableState("common.casts.introducerOnly", false);
   const [month, setMonth] = useRecoverableState("common.casts.month", currentMonth());
@@ -132,12 +137,26 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
   const canSetNoIntroducer = editedCast && !newRegistration && !editing?.introducerId && !introducerDirty
     && castIntroducerOverrideForMonth(editedCast, month) !== false;
   const entryFeeMonth = editing?.status !== "trial" && editing?.hiredAt?.slice(0, 7) === editMonth;
+  const plan = editing?.entryInstallments;
+  const previousTerms = castIntroducerOverrideForMonth(editedCast, editMonth);
+  const previousId = previousTerms === false ? undefined : previousTerms?.id ?? editedCast?.introducerId;
+  const originalId = data.introducers.find(row => row.id === previousId)?.id;
+  const entry = editing && editing.status !== "trial" && !sharedIntroducer && editing.hiredAt && isValidIsoDate(editing.hiredAt)
+    && (plan?.order.includes(editMonth) || (entryFeeMonth && introducer?.entryAdvisoryEnabled))
+    ? entryEditor({
+      plan, draft: entryDraft, hireMonth: editing.hiredAt.slice(0, 7), month: editMonth, states: data.monthStates ?? [],
+      originalId, target: introducer, payees: data.introducers, changed: introducerDirty, singleAmount: editing.entryAdvisoryFee,
+    }) : undefined;
+  const entryIssue = plan && editing?.hiredAt?.slice(0, 7) !== plan.order[0]
+    ? "分割入店顧問料の設定中は採用月を変更できません。" : entry?.issue;
+  const saveBlocked = Boolean(busy || entryIssue || (introducerOnly && !introducerDirty && !entry?.edit));
 
   const begin = (row?: CastRecord, mode: "details" | "conversion" | "introducer" = "details") => {
     const converting = mode === "conversion";
     setSourceTrialId(converting && row ? row.id : "");
     setIntroducerOnly(mode === "introducer");
     setIntroducerDirty(false);
+    setEntryDraft(null);
     setRate(row && row.status !== "trial" ? rateForMonth(row.hourlyRates, month) : 0);
     if (!row) {
       const date = dateInMonth(month);
@@ -161,7 +180,8 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
     const hasUnapprovedWork = data.closings.some((closing) => closing.status !== "approved"
       && closing.casts.some((cast) => cast.kind === "regular" && cast.masterId === row.id));
     const recheck = hasUnapprovedWork ? "\n承認前の日次は残ります。再送・承認の前にキャスト照合を修正してください。" : "";
-    if (!window.confirm(`「${row.name}」の入店を取り消し、${trialMonth}月度の体入キャストに戻しますか？\n入店顧問料も取り消します。${recheck}`)) return;
+    const pending = installmentCancellation(row, data.monthStates ?? [], () => true, data.introducers);
+    if (!window.confirm(`「${row.name}」の入店を取り消し、${trialMonth}月度の体入キャストに戻しますか？\n入店顧問料も取り消します。${pending ? `\n${pending}` : ""}${recheck}`)) return;
     if (await run(() => cancelCastConversion(row.id, row.updatedAt, user), "入店を取り消し、元の体入キャストに戻しました。")) {
       setMonth(trialMonth);
       setTab("trial");
@@ -198,7 +218,10 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
               <button className="button secondary mini" disabled={busy} onClick={() => begin(row)}>編集</button>
               {canRegisterDeparture && <button className="button secondary mini" disabled={busy || hasApprovedWork} onClick={() => {
                 const date = promptDepartureDate(month);
-                if (date) void run(() => departCast(row.id, date, row.updatedAt, user), "退店を登録しました。");
+                if (!date) return;
+                const pending = installmentCancellation(row, data.monthStates ?? [], key => key > date.slice(0, 7), data.introducers);
+                if (pending && !window.confirm(`退店月の翌月以降の分割入店顧問料を取り消します。\n\n${pending}\n\n退店を登録しますか？`)) return;
+                void run(() => departCast(row.id, date, row.updatedAt, user), "退店を登録しました。");
               }}>退店</button>}
               {hasEntryConversion && <button type="button" className="button danger mini" disabled={busy || Boolean(cancelReason)} onClick={() => {
                 if (trialMonth && !cancelReason) return cancelEntry(row, trialMonth);
@@ -207,7 +230,14 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
                 ? <StatusPill tone="good">{converted?.hiredAt ? `${converted.hiredAt} 入店` : "入店済み"}</StatusPill>
                 : <button className="button secondary mini" disabled={busy} onClick={() => begin(row, "conversion")}>入店</button>)}
               {shared.id !== row.id && !shared.deletedAt && <button className="button secondary mini" disabled={busy} onClick={() => begin(shared, "introducer")}>紹介者変更</button>}
-              {tab === "departed" && <button className="button secondary mini" disabled={busy} onClick={() => void run(() => restoreCast(row.id, row.updatedAt, user), "退店登録を取り消しました。")}>退店取消</button>}
+              {tab === "departed" && <button className="button secondary mini" disabled={busy} onClick={() => {
+                const restored = row.entryInstallments?.order.filter(key => row.entryInstallments?.months[key].cancelled === "departed"
+                  && data.introducers.some(person => person.id === row.entryInstallments?.months[key].introducerId)
+                  && !data.monthStates?.some(state => state.month === key && state.status !== "open"))
+                  .map(key => `${key}月度　${row.entryInstallments!.months[key].introducerName}　${yen.format(row.entryInstallments!.months[key].amount)}`).join("\n");
+                if (restored && !window.confirm(`以下の分割入店顧問料を再計上します。\n\n${restored}\n\n退店登録を取り消しますか？`)) return;
+                void run(() => restoreCast(row.id, row.updatedAt, user), "退店登録を取り消しました。");
+              }}>退店取消</button>}
               {(tab === "trial" || tab === "departed") && <button className="button danger mini" disabled={busy} onClick={() => {
                 const message = tab === "trial" ? `体入キャスト「${row.name}」を完全削除しますか？\n過去の送信済み日次データは削除されません。` : `「${row.name}」を完全削除しますか？`;
                 if (window.confirm(message)) void run(() => deleteCast(row.id, row.updatedAt, user), "キャストデータを完全削除しました。");
@@ -220,10 +250,13 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
     </Card>
     {editing && <Modal title={introducerOnly ? `${editing.name}の紹介者変更` : sourceTrialId ? "体入キャストを入店登録" : editing.id ? "キャストデータ編集" : editing.status === "trial" ? "体入キャスト登録" : "新規キャスト入店"} disabled={busy} onClose={() => setEditing(null)}><form className="stack" onSubmit={async (event) => {
       event.preventDefault();
-      if (introducerOnly && !introducerDirty) return;
+      if (saveBlocked) return;
       const value = { ...editing } as Parameters<typeof saveCast>[0];
-      if (!entryFeeMonth) delete value.entryAdvisoryFee;
-      if (sharedIntroducer || (!newRegistration && !introducerDirty)) {
+      delete value.entryInstallments;
+      if (entry?.edit) value.entryPlanEdit = entry.edit;
+      const changingMode = entry?.edit && (!plan || entry.edit.mode === "single");
+      if (!entryFeeMonth || entry?.draft.mode === "split") delete value.entryAdvisoryFee;
+      if (sharedIntroducer || (!newRegistration && !introducerDirty && !changingMode)) {
         delete value.introducerId;
         delete value.attendanceAdvisoryFee;
         delete value.entryAdvisoryFee;
@@ -260,9 +293,14 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
       </>}
       {sharedIntroducer ? <Field label={`${month}月度の紹介者`} hint={sharedIntroducer.deletedAt ? "同月に入店した在籍記録と共有しています。" : "同月の在籍記録と共有しています。変更は一覧の「紹介者変更」から行えます。"}>
         <output>{castIntroducerForDisplay(sharedIntroducer, month, data)?.name || "—"}</output>
-      </Field> : <Field label={`${editMonth}月度の紹介者`} hint="未確定月は対象月全体に選択した紹介者を適用します。「紹介者なし」の紹介料・顧問料は0円です。確定済みの支払は確定時の金額を使用します。"><select className="input" value={editing.introducerId || (canSetNoIntroducer ? "__unset__" : "")} onChange={(e) => {
+      </Field> : <Field label={`${editMonth}月度の紹介者`} hint="未確定月は対象月全体に選択した紹介者を適用します。確定済みの支払は確定時の金額を使用します。"><select className="input" value={editing.introducerId || (canSetNoIntroducer ? "__unset__" : "")} onChange={(e) => {
         const introducerId = e.target.value || undefined;
         const selectedIntroducer = data.introducers.find((row) => row.id === introducerId);
+        if (entryDraft && ((plan && (entry?.edit?.amounts || entry?.issue && !entry?.assigning || entryDraft.mode === "single"))
+          || (!plan && entryDraft.mode === "split" && !selectedIntroducer?.entryAdvisoryEnabled))) {
+          if (!window.confirm("入店顧問料の未保存の分割設定を破棄して紹介者を変更しますか？")) return;
+          setEntryDraft(null);
+        } else if (entryDraft?.action) setEntryDraft({ ...entryDraft, action: undefined });
         setIntroducerDirty(true);
         setEditing({
           ...editing,
@@ -271,18 +309,18 @@ function CastManager({ data, user, busy, run, onDirtyChange }: Props) {
           entryAdvisoryFee: selectedIntroducer?.entryAdvisoryEnabled ? editing.entryAdvisoryFee : undefined,
         });
       }}>{canSetNoIntroducer && <option value="__unset__" disabled>月度の紹介者未設定</option>}<option value="">紹介者なし</option>{!introducer && editing.introducerId && <option value={editing.introducerId} disabled>{historicalIntroducer?.name || "紹介者"}（削除済み）</option>}{data.introducers.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></Field>}
-      {editing.status !== "trial" && introducer && <div className="grid two">
-        {introducer.attendanceAdvisoryEnabled && <Field label="1出勤あたり顧問料"><MoneyInput value={editing.attendanceAdvisoryFee || 0} onChange={(value) => {
+      {editing.status !== "trial" && introducer?.attendanceAdvisoryEnabled &&
+        <Field label="1出勤あたり顧問料"><MoneyInput value={editing.attendanceAdvisoryFee || 0} onChange={(value) => {
           setIntroducerDirty(true);
           setEditing({ ...editing, attendanceAdvisoryFee: value });
         }} /></Field>}
-        {entryFeeMonth && introducer.entryAdvisoryEnabled && <Field label="入店顧問料"><MoneyInput showZero value={editing.entryAdvisoryFee ?? 0} onChange={(value) => {
-          setIntroducerDirty(true);
-          setEditing({ ...editing, entryAdvisoryFee: value });
-        }} /><small>0円で保存すると、未確定の入店顧問料を取り消します。</small></Field>}
-      </div>}
+      {entryIssue && entryIssue !== entry?.issue && <p role="alert" className="compact-text">{entryIssue}</p>}
+      {entry && <EntryInstallmentForm editor={entry} onDraft={setEntryDraft} onSingle={(value) => {
+        setIntroducerDirty(true);
+        setEditing({ ...editing, entryAdvisoryFee: value });
+      }} />}
       {!introducerOnly && <Field label="備考"><textarea className="input" rows={3} value={editing.note || ""} onChange={(e) => setEditing({ ...editing, note: e.target.value })} /></Field>}
-      <div className="actions"><button className="button" disabled={busy || (introducerOnly && !introducerDirty)}>保存</button><button type="button" className="button secondary" onClick={() => setEditing(null)}>取消</button></div>
+      <div className="actions"><button className="button" disabled={saveBlocked}>保存</button><button type="button" className="button secondary" onClick={() => setEditing(null)}>取消</button></div>
     </form></Modal>}
   </div>;
 }
@@ -415,22 +453,70 @@ function DriverManager({ data, user, busy, run, onDirtyChange }: Props) {
   return <div className="grid"><div className="tabs"><button className={tab === "active" ? "active" : ""} onClick={() => setTab("active")}>在籍ドライバー<b>{data.drivers.filter((r) => r.status === "active").length}</b></button><button className={tab === "departed" ? "active" : ""} onClick={() => setTab("departed")}>退店ドライバー<b>{data.drivers.filter((r) => r.status === "departed").length}</b></button></div><Card title="送迎ドライバーデータ" action={tab === "active" ? <button className="button" disabled={busy} onClick={() => setEditing({ name: "", hiredAt: today(), dailyRate: 0, status: "active", note: "" })}>新規登録</button> : null}><Table headers={tab === "departed" ? ["名前", "採用日", "退店日", "日給", "備考", "操作"] : ["名前", "採用日", "日給", "備考", "操作"]}>{data.drivers.filter((r) => r.status === tab).map((row) => <tr key={row.id}><td>{row.name}</td><td>{row.hiredAt}</td>{tab === "departed" && <td>{row.departedAt || "—"}</td>}<td>{yen.format(row.dailyRate)}</td><td>{row.note || "—"}</td><td><div className="row-actions"><button className="button secondary mini" disabled={busy} onClick={() => setEditing(row)}>編集</button>{row.status === "active" && <button className="button secondary mini" disabled={busy} onClick={() => { const date = promptDepartureDate(); if (date) void run(() => saveDriver({ ...row, status: "departed", departedAt: date }, user), "退店ドライバーへ移管しました。"); }}>退店</button>}{row.status === "departed" && <button className="button secondary mini" disabled={busy} onClick={() => void run(() => saveDriver({ ...row, status: "active", departedAt: undefined }, user), "退店登録を取り消しました。")}>退店取消</button>}{row.status === "departed" && <button className="button danger mini" disabled={busy} onClick={() => { if (window.confirm(`「${row.name}」を完全削除しますか？`)) void run(() => deleteDriver(row.id, row.updatedAt, user), "ドライバーを完全削除しました。"); }}>完全削除</button>}</div></td></tr>)}</Table></Card>{editing && <Modal title="ドライバー登録・編集" disabled={busy} onClose={() => setEditing(null)}><form className="stack" onSubmit={async (e) => { e.preventDefault(); const saved = await run(() => saveDriver(editing as DriverRecord, user), editing.id ? "ドライバーを更新しました。" : "ドライバーを登録しました。"); if (saved) setEditing(null); }}><Field label="名前"><input className="input" required value={editing.name || ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field><div className="grid two"><Field label="採用日"><input className="input" required type="date" value={editing.hiredAt || ""} onChange={(e) => setEditing({ ...editing, hiredAt: e.target.value })} /></Field><Field label="日給"><MoneyInput min={1} value={editing.dailyRate || 0} onChange={(value) => setEditing({ ...editing, dailyRate: value })} /></Field></div><Field label="備考"><textarea className="input" rows={3} value={editing.note || ""} onChange={(e) => setEditing({ ...editing, note: e.target.value })} /></Field><div className="actions"><button className="button" disabled={busy}>保存</button><button type="button" className="button secondary" onClick={() => setEditing(null)}>取消</button></div></form></Modal>}</div>;
 }
 
-const feeLabels: Record<IntroducerFeeType, string> = { sales10: "本指名売上10%", netSales10: "酒代原価引き売上10%", gross10: "総支給額10%", higherSalesGross10: "売上10%・総支給額10%の高い方", higherNetSalesGross10: "原価引き売上10%・総支給額10%の高い方" };
+const feeLabels: Record<IntroducerFeeType, string> = {
+  sales10: "本指名売上10%",
+  netSales10: "酒代原価引き売上10%",
+  gross10: "総支給額10%",
+  higherSalesGross10: "売上10%・総支給額10%の高い方",
+  higherNetSalesGross10: "原価引き売上10%・総支給額10%の高い方",
+  none: "紹介料発生なし",
+};
 
-export function introducerDeletionConfirmation(introducerName: string, linkedCasts: Pick<CastRecord, "name" | "status">[]) {
+export function introducerDeletionConfirmation(introducerName: string, linkedCasts: Pick<CastRecord, "name" | "status">[], cancellations: string[] = []) {
   if (!linkedCasts.length) return `「${introducerName}」を削除しますか？`;
   const statusLabels: Record<CastRecord["status"], string> = { active: "在籍", trial: "体入", departed: "退店" };
   const castList = [...linkedCasts]
     .sort((left, right) => left.name.localeCompare(right.name, "ja") || left.status.localeCompare(right.status))
     .map((cast) => `・${cast.name}（${statusLabels[cast.status]}）`)
     .join("\n");
-  return `「${introducerName}」には次のキャストが紐づいています。\n\n${castList}\n\nこのまま削除すると、上記キャストは削除した月の紹介者報酬（歩合・出勤顧問料・入店顧問料）が発生しません。\n同じ月に有効な紹介者を設定し直した場合のみ、その紹介者を当月全体の算出対象にします。\n\n削除を続けますか？`;
+  const pending = cancellations.length ? `\n\n以下の未確定の分割入店顧問料も取り消します。\n\n${cancellations.join("\n\n")}` : "";
+  return `「${introducerName}」には次のキャストが紐づいています。\n\n${castList}\n\nこの紹介者には削除した月の紹介者報酬（歩合・出勤顧問料・入店顧問料）が発生しません。\n同じ月に有効な紹介者を設定し直した場合のみ、その紹介者を当月全体の算出対象にします。${pending}\n\n削除を続けますか？`;
 }
 
 function IntroducerManager({ data, user, busy, run, onDirtyChange }: Props) {
   const [editing, setEditing] = useRecoverableState<Partial<IntroducerRecord> | null>("common.introducers.editing", null);
   useCommonDirty(onDirtyChange, Boolean(editing));
-  return <Card title="紹介者データ" description="報酬形態と顧問料の有無を管理します。" action={<button className="button" disabled={busy} onClick={() => setEditing({ name: "", feeType: "sales10", attendanceAdvisoryEnabled: false, entryAdvisoryEnabled: false, note: "" })}>新規登録</button>}><Table headers={["紹介者", "報酬形態", "出勤顧問料", "入店顧問料", "備考", "操作"]}>{data.introducers.map((row) => <tr key={row.id}><td><strong>{row.name}</strong></td><td className="wrap-cell">{feeLabels[row.feeType]}</td><td>{row.attendanceAdvisoryEnabled ? "あり" : "なし"}</td><td>{row.entryAdvisoryEnabled ? "あり" : "なし"}</td><td>{row.note || "—"}</td><td><div className="row-actions"><button className="button secondary mini" disabled={busy} onClick={() => setEditing(row)}>編集</button><button className="button danger mini" disabled={busy} onClick={() => { const linkedCasts = data.casts.filter((cast) => cast.introducerId === row.id); if (window.confirm(introducerDeletionConfirmation(row.name, linkedCasts))) void run(() => deleteIntroducer(row.id, row.updatedAt, linkedCasts.map(({ id, updatedAt }) => ({ id, updatedAt })), user), "紹介者を削除しました。"); }}>削除</button></div></td></tr>)}</Table>{editing && <Modal title="紹介者登録・編集" disabled={busy} onClose={() => setEditing(null)}><form className="stack" onSubmit={async (e) => { e.preventDefault(); const saved = await run(() => saveIntroducer(editing as IntroducerRecord, user), editing.id ? "紹介者を更新しました。" : "紹介者を登録しました。"); if (saved) setEditing(null); }}><Field label="紹介者名"><input className="input" required value={editing.name || ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field><Field label="紹介者報酬形態"><select className="input" value={editing.feeType} onChange={(e) => setEditing({ ...editing, feeType: e.target.value as IntroducerFeeType })}>{Object.entries(feeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field><div className="grid two"><label className="check-row"><input type="checkbox" checked={editing.attendanceAdvisoryEnabled || false} onChange={(e) => setEditing({ ...editing, attendanceAdvisoryEnabled: e.target.checked })} />出勤顧問料あり</label><label className="check-row"><input type="checkbox" checked={editing.entryAdvisoryEnabled || false} onChange={(e) => setEditing({ ...editing, entryAdvisoryEnabled: e.target.checked })} />入店顧問料あり</label></div><Field label="備考"><textarea className="input" rows={3} value={editing.note || ""} onChange={(e) => setEditing({ ...editing, note: e.target.value })} /></Field><div className="actions"><button className="button" disabled={busy}>保存</button><button type="button" className="button secondary" onClick={() => setEditing(null)}>取消</button></div></form></Modal>}</Card>;
+  const remove = (row: IntroducerRecord) => {
+    const linked = linkedInstallmentCasts([...data.casts, ...(data.archivedCasts ?? [])], row.id);
+    const cancellations = linked.map(cast => installmentCancellation(cast, data.monthStates ?? [],
+      key => cast.entryInstallments?.months[key].introducerId === row.id, data.introducers)).filter(Boolean);
+    if (!window.confirm(introducerDeletionConfirmation(row.name, linked, cancellations))) return;
+    void run(() => deleteIntroducer(row.id, row.updatedAt, linked.map(({ id, updatedAt }) => ({ id, updatedAt })), user), "紹介者を削除しました。");
+  };
+  return <Card title="紹介者データ" description="報酬形態と顧問料の有無を管理します。" action={
+    <button className="button" disabled={busy} onClick={() => setEditing({ name: "", feeType: "sales10", attendanceAdvisoryEnabled: false, entryAdvisoryEnabled: false, note: "" })}>新規登録</button>
+  }>
+    <Table headers={["紹介者", "報酬形態", "出勤顧問料", "入店顧問料", "備考", "操作"]}>
+      {data.introducers.map((row) => <tr key={row.id}>
+        <td><strong>{row.name}</strong></td><td className="wrap-cell">{feeLabels[row.feeType]}</td>
+        <td>{row.attendanceAdvisoryEnabled ? "あり" : "なし"}</td><td>{row.entryAdvisoryEnabled ? "あり" : "なし"}</td><td>{row.note || "—"}</td>
+        <td><div className="row-actions">
+          <button className="button secondary mini" disabled={busy} onClick={() => setEditing(row)}>編集</button>
+          <button className="button danger mini" disabled={busy} onClick={() => remove(row)}>削除</button>
+        </div></td>
+      </tr>)}
+    </Table>
+    {editing && <Modal title="紹介者登録・編集" disabled={busy} onClose={() => setEditing(null)}>
+      <form className="stack" onSubmit={async (e) => {
+        e.preventDefault();
+        const saved = await run(() => saveIntroducer(editing as IntroducerRecord, user), editing.id ? "紹介者を更新しました。" : "紹介者を登録しました。");
+        if (saved) setEditing(null);
+      }}>
+        <Field label="紹介者名"><input className="input" required value={editing.name || ""} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field>
+        <Field label="紹介者報酬形態" hint={editing.feeType === "none" ? "選択した顧問料だけを計上します。" : undefined}>
+          <select className="input" value={editing.feeType} onChange={(e) => setEditing({ ...editing, feeType: e.target.value as IntroducerFeeType })}>
+            {Object.entries(feeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </Field>
+        <div className="grid two">
+          <label className="check-row"><input type="checkbox" checked={editing.attendanceAdvisoryEnabled || false} onChange={(e) => setEditing({ ...editing, attendanceAdvisoryEnabled: e.target.checked })} />出勤顧問料あり</label>
+          <label className="check-row"><input type="checkbox" checked={editing.entryAdvisoryEnabled || false} onChange={(e) => setEditing({ ...editing, entryAdvisoryEnabled: e.target.checked })} />入店顧問料あり</label>
+        </div>
+        <Field label="備考"><textarea className="input" rows={3} value={editing.note || ""} onChange={(e) => setEditing({ ...editing, note: e.target.value })} /></Field>
+        <div className="actions"><button className="button" disabled={busy}>保存</button><button type="button" className="button secondary" onClick={() => setEditing(null)}>取消</button></div>
+      </form>
+    </Modal>}
+  </Card>;
 }
 
 function LiquorManager({ data, user, busy, run, onDirtyChange }: Props) {

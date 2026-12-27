@@ -130,6 +130,37 @@ describe("紹介者支払の合計一覧と詳細", () => {
   });
 
   it.each([
+    [true, false], [false, true], [true, true], [false, false],
+  ])("紹介料発生なしの詳細は設定項目と支払合計だけ表示（出勤 %s、入店 %s）", (attendance, entry) => {
+    const rows = [payment("intro-a", "cast-1", {
+      feeType: "none", adopted: "紹介料発生なし", attendanceAdvisoryEnabled: attendance, entryAdvisoryEnabled: entry,
+      salesFee: 0, grossFee: 0, entryAdvisory: 0, attendanceAdvisory: 0, advisory: 0, total: 0,
+    })];
+    render(rows);
+    click("詳細");
+    const markup = render(rows);
+    expect(markup.includes("<th>出勤顧問料</th>")).toBe(attendance);
+    expect(markup.includes("<th>入店顧問料</th>")).toBe(entry);
+    expect(markup).toContain("<th>支払合計</th>");
+    expect(markup).not.toMatch(/<th>(売上算定額|売上10%|総支給額|総支給10%|採用タイプ)<\/th>|112,500|88,000/);
+  });
+
+  it("歩合の対象者と入店顧問料のみの人が混在しても0円の分割と残額を区別する", () => {
+    const rows = [payment("intro-a", "cast-1"), payment("intro-a", "cast-2", {
+      adopted: "入店顧問料のみ", salesBase: 990_000, attendanceAdvisoryEnabled: false, entryAdvisoryEnabled: true,
+      attendanceAdvisory: 0, entryAdvisory: 0, advisory: 0, total: 0,
+      entryInstallment: { total: 100000, remaining: 70000, index: 2, count: 3 },
+    })];
+    render(rows);
+    click("詳細");
+    const markup = render(rows);
+    expect(markup).toContain("112,500");
+    expect(markup).not.toContain("990,000");
+    expect(markup).toContain("￥0<br/><small>残り ￥70,000（2回目／全3回）</small>");
+    expect(markup).toContain("￥16,250");
+  });
+
+  it.each([
     { salesBase: 112500.9, display: "￥112,500" },
     { salesBase: -112500.9, display: "-￥112,500" },
     { salesBase: -0.9, display: "￥0" },
