@@ -5,7 +5,7 @@ import type { User } from "firebase/auth";
 import { castHasApprovedRegularWork, castHasApprovedWork, castIntroducerForDisplay, castIntroducerOverrideForMonth, castSharedIntroducerMemberForMonth, castStatusForMonth, castTrialRateForMonth } from "@/domain/cast-monthly";
 import type { CastRecord, DriverRecord, IntroducerFeeType, IntroducerRecord, LiquorRecord, StaffRecord, WorkspaceData } from "@/domain/gms";
 import { dayAfterIsoDate, rateForMonth } from "@/domain/gms";
-import { linkedInstallmentCasts } from "@/domain/entry-installments";
+import { castsForIntroducerDeletion } from "@/domain/entry-installments";
 import { EntryInstallmentForm, entryEditor, installmentCancellation, type EntryDraft } from "./entry-installment-form";
 import { latestTrialDate, trialDates } from "@/domain/trial-days";
 import { trialNameIds } from "@/domain/trial-registration";
@@ -470,14 +470,14 @@ export function introducerDeletionConfirmation(introducerName: string, linkedCas
     .map((cast) => `・${cast.name}（${statusLabels[cast.status]}）`)
     .join("\n");
   const pending = cancellations.length ? `\n\n以下の未確定の分割入店顧問料も取り消します。\n\n${cancellations.join("\n\n")}` : "";
-  return `「${introducerName}」には次のキャストが紐づいています。\n\n${castList}\n\nこの紹介者には削除した月の紹介者報酬（歩合・出勤顧問料・入店顧問料）が発生しません。\n同じ月に有効な紹介者を設定し直した場合のみ、その紹介者を当月全体の算出対象にします。${pending}\n\n削除を続けますか？`;
+  return `「${introducerName}」には次のキャストが紐づいています。\n当月以降の月度設定と分割入店顧問料の支払先も含みます。\n\n${castList}\n\nこの紹介者には削除した月の紹介者報酬（歩合・出勤顧問料・入店顧問料）が発生しません。\n翌月以降にこの紹介者を指定した設定も無効になります。確定済みの金額は変わりません。\n同じ月に有効な紹介者を設定し直した場合のみ、その紹介者を当月全体の算出対象にします。${pending}\n\n削除を続けますか？`;
 }
 
 function IntroducerManager({ data, user, busy, run, onDirtyChange }: Props) {
   const [editing, setEditing] = useRecoverableState<Partial<IntroducerRecord> | null>("common.introducers.editing", null);
   useCommonDirty(onDirtyChange, Boolean(editing));
   const remove = (row: IntroducerRecord) => {
-    const linked = linkedInstallmentCasts([...data.casts, ...(data.archivedCasts ?? [])], row.id);
+    const linked = castsForIntroducerDeletion([...data.casts, ...(data.archivedCasts ?? [])], row.id, currentMonth());
     const cancellations = linked.map(cast => installmentCancellation(cast, data.monthStates ?? [],
       key => cast.entryInstallments?.months[key].introducerId === row.id, data.introducers)).filter(Boolean);
     if (!window.confirm(introducerDeletionConfirmation(row.name, linked, cancellations))) return;

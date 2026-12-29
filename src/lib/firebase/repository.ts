@@ -62,7 +62,7 @@ import { normalizeDailyEmployeePayments } from "@/domain/employee-payments";
 import { validateAccountingExpenseInputs, validateConsumptionTaxRate } from "@/domain/accounting-expenses";
 import { castAccountingAttendanceSources, castAccountingInputTotals, normalizeCastAccountingInputs } from "@/domain/cast-accounting-inputs";
 import { castHasApprovedRegularWork, castHasApprovedWork, castIntroducerOverrideForMonth, isCastMonth } from "@/domain/cast-monthly";
-import { linkedInstallmentCasts, resolveEntryPlan, setDepartureOnPlan, type EntryPlanEdit, type PlanStates } from "@/domain/entry-installments";
+import { castsForIntroducerDeletion, resolveEntryPlan, setDepartureOnPlan, type EntryPlanEdit, type PlanStates } from "@/domain/entry-installments";
 import { hasTrialDay, latestTrialDate, trialRateOnDate } from "@/domain/trial-days";
 import { newTrialId, trialConflict } from "@/domain/trial-registration";
 import { buildCastSalesRankingRoster, normalizeCastSalesRankingRoster } from "@/domain/cast-sales-ranking";
@@ -2221,11 +2221,13 @@ export async function deleteIntroducer(
     if (!existing) return;
     assertFresh(existing, expectedUpdatedAt);
     const allCasts = asArray<CastRecord>(castsSnapshot.val());
-    const linkedCasts = allCasts.filter((cast) => !cast.deletedAt && cast.introducerId === id);
-    if (introducerDeletionLinkedCastSignature(linkedInstallmentCasts(allCasts, id)) !== introducerDeletionLinkedCastSignature(expectedLinkedCasts)) {
+    const affected = castsForIntroducerDeletion(allCasts, id, deletionMonth);
+    if (introducerDeletionLinkedCastSignature(affected) !== introducerDeletionLinkedCastSignature(expectedLinkedCasts)) {
       throw new Error("紐づくキャストが更新されています。最新データを読み込み、対象者を確認してから紹介者を削除してください。");
     }
 
+    // 旧形式の削除イベントは従来の直接紐付けだけに記録。月度設定は紹介者ID別の削除記録を参照する。
+    const linkedCasts = allCasts.filter((cast) => !cast.deletedAt && cast.introducerId === id);
     const events = (eventsSnapshot.val() || {}) as Record<string, Record<string, IntroducerEntryEvent>>;
     const states = (statesSnapshot.val() || {}) as Record<string, AccountingMonthState>;
     const eventPlan: EntryEventPlan = {};

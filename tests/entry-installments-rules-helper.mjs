@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 
 // 制約を共通化してルール生成と既存保護式の差分検査に使う。
-// beforeの権限式は変更しない。本番への適用時には公開済みルールを基点にする。
-const dev = "$workspace === 'accounting-dev'";
-const onlyDev = (expr) => "($workspace !== 'accounting-dev' || (" + expr + "))";
-const check = (expr) => ({ ".validate": onlyDev(expr) });
+// 開発・本番の対象パスだけを検証し、既存の読取・書込権限は変更しない。
+const workspaces = "($workspace === 'accounting-dev' || $workspace === 'accounting')";
+const both = (expr) => "(($workspace !== 'accounting-dev' && $workspace !== 'accounting') || (" + expr + "))";
+const check = (expr) => ({ ".validate": both(expr) });
 const all = (conditions) => "(" + conditions.join(" && ") + ")";
 const any = (conditions) => "(" + conditions.join(" || ") + ")";
 const slots = Array.from({length: 6}, (_, i) => i);
@@ -37,7 +37,7 @@ const sameStructure = all([
   unchanged("entryInstallments/total"),
   ...slots.map(i => unchanged("entryInstallments/order/" + i)),
 ]);
-const castGuard = onlyDev(any([
+const castGuard = both(any([
   "(!" + beforePlan + ".exists() && !" + afterPlan + ".exists())",
   all([
     "(!data.exists() || (newData.child('updatedAt').val() !== data.child('updatedAt').val() && newData.child('previousUpdatedAt').val() === data.child('updatedAt').val()))",
@@ -105,7 +105,7 @@ const installments = {
 
 const none = "newData.child('feeType').val() === 'none'";
 const adopted = "newData.child('adopted').val() === '紹介料発生なし'";
-const paymentGuard = onlyDev(all([
+const paymentGuard = both(all([
   "(!newData.child('attendanceAdvisoryEnabled').exists() || newData.child('attendanceAdvisoryEnabled').isBoolean())",
   "(!newData.child('entryAdvisoryEnabled').exists() || newData.child('entryAdvisoryEnabled').isBoolean())",
   "(newData.child('attendanceAdvisoryEnabled').val() !== false || newData.child('attendanceAdvisory').val() === 0)",
@@ -159,14 +159,14 @@ function transform(input, undo) {
   const payment = w.accountingMonthSnapshots.$month.$revision.introducerPayments.$index;
   for (const node of [w.introducers.$id, w.introducerEntryEvents.$month.$castId]) {
     const old = "newData.child('feeType').val() === 'higherNetSalesGross10'";
-    const fresh = old + " || (" + dev + " && " + none + ")";
+    const fresh = old + " || (" + workspaces + " && " + none + ")";
     assert.equal(node[".validate"].includes(fresh), undo);
     assert.ok(node[".validate"].includes(old));
     node[".validate"] = node[".validate"].replace(undo ? fresh : old, undo ? old : fresh);
   }
   const monthly = cast.monthlyIntroducers.$month.feeType;
   const original = "newData.isString() && newData.val().matches(/^(sales10|netSales10|gross10|higherSalesGross10|higherNetSalesGross10)$/)";
-  const next = "(" + original + ") || (" + dev + " && newData.val() === 'none')";
+  const next = "(" + original + ") || (" + workspaces + " && newData.val() === 'none')";
   assert.equal(monthly[".validate"], undo ? next : original);
   monthly[".validate"] = undo ? original : next;
   suffix(cast, castGuard);

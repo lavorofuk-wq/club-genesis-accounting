@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CastRecord, IntroducerRecord } from "./gms";
-import { assertEntryInstallments, installmentMonths, linkedInstallmentCasts, resolveEntryPlan,
+import { assertEntryInstallments, installmentMonths, castsForIntroducerDeletion, resolveEntryPlan,
   setDepartureOnPlan, validPaymentAdvisories, type EntryPlanChange } from "./entry-installments";
 
 const payee: IntroducerRecord = { id: "old", name: "紹介者A", feeType: "none", entryAdvisoryEnabled: true,
@@ -16,6 +16,22 @@ const newPayee = { ...payee, id: "new", name: "紹介者B" };
 const change: EntryPlanChange = { ...input, before, changingIntroducer: true, selectedMonth: "2027-01", introducer: newPayee };
 
 describe("分割入店顧問料", () => {
+  it("紹介者削除の警告には月度での変更前後の支払先と予約済みの将来月を含め、過去だけの指定は除く", () => {
+    const terms = { ...newPayee, attendanceAdvisoryFee: 0, entryAdvisoryFee: 0 };
+    const cast = { ...before, monthlyIntroducers: { "2027-01": terms, "2027-03": false as const } };
+    const list = (month: string) => castsForIntroducerDeletion([cast], newPayee.id, month);
+    expect(list("2026-12")).toEqual([cast]);
+    expect(list("2027-01")).toEqual([cast]);
+    expect(list("2027-02")).toEqual([cast]);
+    expect(list("2027-03")).toEqual([]);
+    expect(castsForIntroducerDeletion([cast], "old", "2027-02")).toEqual([cast]);
+    expect(castsForIntroducerDeletion([{ ...cast, entryCancelledAt: "2026-12-20" }], "old", "2027-01")).toEqual([]);
+    expect(castsForIntroducerDeletion([{ ...cast, entryInstallments: undefined }], "new", "2027-02")).toHaveLength(1);
+    expect(castsForIntroducerDeletion([{ ...cast, introducerId: "new", monthlyIntroducers: {
+      "2027-01": terms, "2027-03": terms,
+    } }], "new", "2027-02")).toHaveLength(1);
+  });
+
   it("採用月から連続した最大6カ月を年越しで作成し、月0円と1円を許可する", () => {
     expect(installmentMonths("2026-11", 6)).toEqual(["2026-11","2026-12","2027-01","2027-02","2027-03","2027-04"]);
     expect(resolveEntryPlan({ ...input, edit: { mode: "split", total: 1, amounts: [0, 1] } })?.total).toBe(1);
@@ -57,7 +73,7 @@ describe("分割入店顧問料", () => {
     expect(cancelled.months["2027-01"].cancelled).toBe("manual");
     expect(setDepartureOnPlan(cancelled, undefined, {})).toEqual(cancelled);
     expect(() => resolveEntryPlan({ ...input, before: { ...before, entryInstallments: cancelled }, edit: { mode: "single" } })).toThrow();
-    expect(linkedInstallmentCasts([{ ...before, introducerId: "new" }], "old")).toHaveLength(1);
+    expect(castsForIntroducerDeletion([{ ...before, introducerId: "new" }], "old", "2027-01")).toHaveLength(1);
   });
   it("退店月は計上し、退店取消では未確定回のみ復活、削除済み支払先は再配分しない", () => {
     const stopped = setDepartureOnPlan(original, "2026-12", {});

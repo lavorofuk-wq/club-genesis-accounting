@@ -396,6 +396,24 @@ describe("分割入店顧問料の登録と編集", () => {
     expect(order.map(key => updated?.months[key].amount)).toEqual([40000, 10000, 50000]);
   });
 
+  it.each(["2027-01", "2027-02", "2027-03"])("歩合のみ変更した紹介者の削除警告に月度設定（%s）が含まれ、元の分割額は含まれない", (key) => {
+    const confirm = vi.fn(() => false);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-31T15:01:00Z")); // 日本時間2月1日
+    vi.stubGlobal("window", { confirm });
+    try {
+      render({
+        introducers: [intro, other], casts: [{ ...cast, monthlyIntroducers: { ...cast.monthlyIntroducers,
+          [key]: { ...other, attendanceAdvisoryFee: 500, entryAdvisoryFee: 0 },
+        } }],
+      }, "introducers");
+      castForm.buttons.get("削除")!();
+    } finally { vi.unstubAllGlobals(); vi.useRealTimers(); }
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("紹介者B"));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("花子（在籍）"));
+    expect(confirm).not.toHaveBeenCalledWith(expect.stringContaining("取消合計"));
+  });
+
   it("紹介者削除時は歩合を別の紹介者へ移した後の分割も警告し、確定済み月を除く", () => {
     const confirm = vi.fn(() => false);
     vi.stubGlobal("window", { confirm });

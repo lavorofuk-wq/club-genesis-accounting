@@ -1,4 +1,5 @@
 import type { CastRecord, IntroducerFeeType, IntroducerRecord } from "./gms";
+import { castIntroducerOverrideForMonth, isCastMonth } from "./cast-monthly";
 import type { AccountingMonthState, IntroducerPaymentRow } from "./month-accounting";
 
 export type EntryInstallmentMonth = {
@@ -34,10 +35,17 @@ export function installmentMonths(firstMonth: string, count: number): string[] {
     `${Math.floor((start + i) / 12)}-${String((start + i) % 12 + 1).padStart(2, "0")}`);
 }
 
-/** 削除警告には、歩合の紹介者が既に変わり分割分だけが元の紹介者に残る人も含める。 */
-export function linkedInstallmentCasts(casts: CastRecord[], introId: string): CastRecord[] {
-  return casts.filter(c => !c.entryCancelledAt && ((!c.deletedAt && c.introducerId === introId)
-    || Object.values(c.entryInstallments?.months ?? {}).some(row => row?.introducerId === introId && !row.cancelled)));
+/** 削除の確認と直前の照合に使う。歩合の月度設定と分割の支払先は独立して判定する。 */
+export function castsForIntroducerDeletion(casts: CastRecord[], introId: string, deletionMonth: string): CastRecord[] {
+  return casts.filter(cast => {
+    if (cast.entryCancelledAt) return false;
+    if (Object.values(cast.entryInstallments?.months ?? {}).some(row => row?.introducerId === introId && !row.cancelled)) return true;
+    if (cast.deletedAt) return false;
+    const current = castIntroducerOverrideForMonth(cast, deletionMonth);
+    if (cast.introducerId === introId || (current && current.id === introId)) return true;
+    return Object.entries(cast.monthlyIntroducers ?? {}).some(([key, terms]) =>
+      isCastMonth(key) && key > deletionMonth && terms && terms.id === introId);
+  });
 }
 
 export function assertEntryInstallments(plan: EntryInstallments, firstMonth: string) {

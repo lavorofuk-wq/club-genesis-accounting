@@ -5,6 +5,7 @@ import { legacyBottleSourceKey, type CastReward, type CastSalesDay, type CastSal
 import { buildMonthlySnapshot, calculateMonthlyAccounting, canFinalizeMonthlyAccounting, normalizeMonthlyAccountingSnapshot,
   type IntroducerPaymentRow } from "./month-accounting";
 import { calculateCashFunding, cashFundingContext } from "./cash-funding";
+import { resolveEntryPlan } from "./entry-installments";
 import { buildIntroducerExport, type IntroducerExportResults } from "./introducer-export";
 
 const month = "2026-09";
@@ -363,6 +364,68 @@ describe("実際の月次計算・確定snapshotから紹介者明細への結�
         layout: "advisory", total: amounts[i], advisoryDetails: { entry: amounts[i],
           installment: { remaining: i === 2 ? 0 : 69999, index: i + 1, count: 3 } },
       })]);
+    }
+  });
+
+  it.each(["A", "B"] as const)("9月入店、10月から歩合B・分割Aで紹介者%sを削除しても他方の支払と確定明細を維持する", (removed) => {
+    const { data, adjustment, addClosing } = source();
+    const october = "2026-10";
+    const a = data.introducers[0];
+    a.feeType = "none";
+    const b = { ...a, id: "introducer-b", name: "紹介者B", feeType: "sales10" as const };
+    data.introducers.push(b);
+    const member = data.casts[1];
+    data.casts = [member];
+    delete member.convertedFromTrialId;
+    member.entryAdvisoryFee = 0;
+    const fees = { attendanceAdvisoryFee: 500, entryAdvisoryFee: 0 };
+    member.monthlyIntroducers = { [month]: { ...a, ...fees } };
+    member.entryInstallments = resolveEntryPlan({ before: null, hiredMonth: month, selectedMonth: month,
+      introducer: a, changingIntroducer: false, states: {}, edit: { mode: "split", total: 100000, amounts: [30001, 69999] } });
+    const septemberResults = calculateMonthlyAccounting(data, month, adjustment);
+    expect(septemberResults.balance.introducer).toBe(30001);
+    const septemberSnapshot = JSON.stringify(buildMonthlySnapshot(month, 1, "a".repeat(64), adjustment,
+      septemberResults, [], "test-user", "2026-09-30T12:00:00Z"));
+
+    // 日次はAのままでも、10月度の設定のみBへ切り替える。分割の宛先はAに残す。
+    addClosing(`${october}-02`, "regular", 200, a.feeType);
+    member.entryInstallments = resolveEntryPlan({ before: member, hiredMonth: month, selectedMonth: october,
+      introducer: b, changingIntroducer: true, states: { [month]: { status: "closed", currentSnapshotRevision: 1 } },
+      edit: { mode: "split", action: "keep" } });
+    member.monthlyIntroducers[october] = { ...b, ...fees };
+    const octoberAdjustment = { ...adjustment, month: october };
+    const before = calculateMonthlyAccounting(data, october, octoberAdjustment);
+    expect(before.warnings).toEqual([]);
+    expect(before.introducerPayments).toMatchObject([
+      { introducerId: a.id, adopted: "入店顧問料のみ", entryAdvisory: 69999, total: 69999 },
+      { introducerId: b.id, adopted: "売上10%", salesFee: 2000, attendanceAdvisory: 500, entryAdvisory: 0, total: 2500 },
+    ]);
+    expect(before.balance.introducer).toBe(72499);
+    const octoberSnapshot = JSON.stringify(buildMonthlySnapshot(october, 1, "b".repeat(64), octoberAdjustment,
+      before, data.closings, "test-user", "2026-10-10T12:00:00Z"));
+
+    const deleted = removed === "A" ? a : b;
+    const remaining = removed === "A" ? b : a;
+    const completedAt = "2026-10-15T03:00:00.000Z";
+    // 旧データの削除確定履歴は、採用時の紹介者に紐づいたキャストIDだけを保存している。
+    const deletion = { id: deleted.id, introducerId: deleted.id, introducerName: deleted.name, month: october,
+      token: "delete-token", owner: "test-user", deletedAtMs: Date.parse(completedAt), completedAt,
+      completedAtMs: Date.parse(completedAt) + 1, linkedCastIds: removed === "A" ? [member.id] : [] };
+    data.introducers = [remaining];
+    const after = calculateMonthlyAccounting(data, october, octoberAdjustment, [], [], [deletion]);
+    expect(after.warnings).toEqual([]);
+    expect(after.introducerPayments).toEqual(before.introducerPayments.filter(row => row.introducerId === remaining.id));
+    expect(after.balance.introducer).toBe(removed === "A" ? 2500 : 69999);
+    expect(after.balance.profit - before.balance.profit).toBe(removed === "A" ? 69999 : 2500);
+    expect(buildIntroducerExport(after, october).sheets).toEqual(
+      buildIntroducerExport(before, october).sheets.filter(sheet => sheet.name === remaining.name));
+    expect(canFinalizeMonthlyAccounting(data, october, octoberAdjustment, true, [], [], [deletion]).allowed).toBe(true);
+
+    for (const [key, saved, original] of [[month, septemberSnapshot, septemberResults], [october, octoberSnapshot, before]] as const) {
+      const restored = normalizeMonthlyAccountingSnapshot(JSON.parse(saved), key, 1);
+      expect(restored?.balance).toEqual(original.balance);
+      expect(restored?.introducerPayments).toEqual(original.introducerPayments);
+      expect(buildIntroducerExport(restored!, key)).toEqual(buildIntroducerExport(original, key));
     }
   });
 

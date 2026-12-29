@@ -35,7 +35,7 @@ vi.mock("./ready-transaction", () => ({ runReadyTransaction: memory.transaction 
 vi.mock("../client-release", () => ({ assertCurrentClientRelease: vi.fn().mockResolvedValue(undefined) }));
 
 
-import { approveClosing, cancelCastConversion, convertTrialCast, departCast, restoreCast, saveCast, saveStaff, updateTrialDay } from "./repository";
+import { approveClosing, cancelCastConversion, convertTrialCast, deleteIntroducer, departCast, restoreCast, saveCast, saveStaff, updateTrialDay } from "./repository";
 import type { CastRecord, IntroducerRecord } from "@/domain/gms";
 import type { IntroducerEntryEvent } from "@/domain/month-accounting";
 import { castIntroducerOverrideForMonth, castTrialRateForMonth } from "@/domain/cast-monthly";
@@ -240,6 +240,26 @@ describe("入店顧問料の分割登録", () => {
   const split = { mode: "split" as const, total: 90000, amounts: [20000, 0, 70000] };
   const register = () => saveCast({ ...activeRegistration, introducerId: intro.id,
     entryAdvisoryFee: 999, entryPlanEdit: split }, user, "2026-09");
+
+  it.each(["2026-09", "2026-10", "2026-11"])("削除月%sで別の支払先を継続するキャストの月度設定を再照合し、未確認の削除を防ぐ", async month => {
+    const id = await register();
+    const next = { ...intro, id: "next", name: "紹介者B" };
+    memory.write("introducers/next", next);
+    await saveCast({ ...getCast(id), introducerId: next.id, entryPlanEdit: { mode: "split", action: "keep" } }, user, "2026-10");
+    const current = getCast(id);
+    vi.setSystemTime(new Date(month + "-10T12:00:00Z"));
+    await expect(deleteIntroducer(next.id, initialTime, [], user)).rejects.toThrow("紐づくキャスト");
+    await expect(deleteIntroducer(next.id, initialTime, [{ id, updatedAt: initialTime }], user)).rejects.toThrow("紐づくキャスト");
+    expect(memory.read("introducerDeletionLocks/next")).toBeNull();
+    expect(memory.read("introducers/next")).toEqual(next);
+    expect(memory.read("introducerDeletionCommits/next")).toBeNull();
+    await deleteIntroducer(next.id, initialTime, [{ id, updatedAt: current.updatedAt }], user);
+    expect(memory.read("introducers/next")).toBeNull();
+    expect(memory.read("introducerDeletionCommits/next")).toMatchObject({ month, introducerId: next.id });
+    expect(memory.read("introducerMonthEvents/" + month + "/" + id)).toBeNull();
+    expect(getCast(id).entryInstallments).toEqual(current.entryInstallments);
+    expect(memory.read("introducers/intro-1")).toEqual(intro);
+  });
 
   it("新規登録で一括額を除外し、保存済みの明細を書き換える直接入力を無視する", async () => {
     const id = await register();

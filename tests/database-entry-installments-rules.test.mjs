@@ -37,43 +37,48 @@ const makePlan = (order = ["2026-12", "2027-01", "2027-02"]) => ({
 const master = { name: "テスト", createdAt: "a", updatedAt: "b", feeType: "none", entryAdvisoryEnabled: true };
 const active = { name: "試験", legalName: "試験", status: "active", hiredAt: "2026-12-01", hourlyRates: { "2026-12": 5000 },
   entryAdvisoryFee: 0, createdAt: "a", updatedAt: "b" };
-function validPlan(plan, { before, states, masters = { i: master, other: master }, cast, locks, commits } = {}) {
+function validPlan(plan, options = {}) {
+  const result = validatePlan(dev, plan, options);
+  assert.equal(validatePlan(live, plan, options), result, "本番と開発で分割プランの判定が異なります");
+  return result;
+}
+function validatePlan($workspace, plan, { before, states, masters = { i: master, other: master }, cast, locks, commits }) {
   const work = { introducers: masters, accountingMonthStates: states, introducerDeletionLocks: locks, introducerDeletionCommits: commits };
-  const snap = c => new Snapshot({ [dev]: { ...work, casts: { c } } }).child(dev + "/casts/c");
+  const snap = c => new Snapshot({ [$workspace]: { ...work, casts: { c } } }).child($workspace + "/casts/c");
   const data = snap(before && { ...active, entryInstallments: before });
   const next = snap({ ...active, entryInstallments: plan, ...(before && { updatedAt: "c", previousUpdatedAt: "b" }), ...cast });
-  if (!validate(w.casts.$id, data, next)) return false;
+  if (!validate(w.casts.$id, data, next, { $workspace })) return false;
   if (!plan) return true;
   const rules = w.casts.$id.entryInstallments;
   const old = data.child("entryInstallments");
   const fresh = next.child("entryInstallments");
-  if (!validate(rules, old, fresh)) return false;
+  if (!validate(rules, old, fresh, { $workspace })) return false;
   for (const key of Object.keys(plan)) {
-    if (!rules[key] && !validate(rules.$other, old.child(key), fresh.child(key))) return false;
+    if (!rules[key] && !validate(rules.$other, old.child(key), fresh.child(key), { $workspace })) return false;
   }
   for (const $slot of Object.keys(plan.order)) {
     const path = "order/" + $slot;
-    if (!validate(rules.order.$slot, old.child(path), fresh.child(path), { $slot })) return false;
+    if (!validate(rules.order.$slot, old.child(path), fresh.child(path), { $workspace, $slot })) return false;
   }
   for (const [$month, record] of Object.entries(plan.months)) {
     const path = "months/" + $month;
-    if (!validate(rules.months.$month, old.child(path), fresh.child(path), { $month })) return false;
+    if (!validate(rules.months.$month, old.child(path), fresh.child(path), { $workspace, $month })) return false;
     for (const $field of Object.keys(record)) {
       const field = path + "/" + $field;
-      if (!validate(rules.months.$month.$field, old.child(field), fresh.child(field), { $field })) return false;
+      if (!validate(rules.months.$month.$field, old.child(field), fresh.child(field), { $workspace, $field })) return false;
     }
   }
   return true;
 }
 
-test("紹介料発生なしは開発の紹介者・月別条件・一括イベントにのみ許可する", () => {
+test("開発と本番で紹介料発生なしを紹介者・月別条件・一括イベントに許可する", () => {
   const original = withoutEntryInstallmentRules(rules);
   assert.deepEqual(withEntryInstallmentRules(original), rules);
   const event = { id: "c", castId: "c", castName: "試験", month: "2026-12", hiredAt: "2026-12-05", amount: 0,
     introducerId: "i", introducerName: "テスト", createdAt: "a", updatedAt: "a", createdBy: "op", updatedBy: "op" };
-  for (const $workspace of [live, dev]) {
+  for (const $workspace of [live, dev, "other"]) {
     for (const feeType of [...feeTypes, "none", "invalid"]) {
-      const ok = feeTypes.includes(feeType) || ($workspace === dev && feeType === "none");
+      const ok = feeTypes.includes(feeType) || ([dev, live].includes($workspace) && feeType === "none");
       const check = (node, value) => assert.equal(validate(node, new Snapshot(null), new Snapshot(value), { $workspace }), ok);
       check(w.introducers.$id, { ...master, feeType });
       check(w.casts.$id.monthlyIntroducers.$month.feeType, feeType);
@@ -179,9 +184,12 @@ test("紹介者の月次確定行は歩合なしでも有効な顧問料を保�
     const empty = new Snapshot(null);
     const snap = new Snapshot({ ...row, ...patch });
     const detail = snap.child("entryInstallment");
-    return validate(node, empty, snap) && validate(node.entryInstallment, empty, detail)
+    const check = $workspace => validate(node, empty, snap, { $workspace }) && validate(node.entryInstallment, empty, detail, { $workspace })
       && Object.keys(detail.val() ?? {}).every($field =>
-        validate(node.entryInstallment.$field, empty, detail.child($field), { $field }));
+        validate(node.entryInstallment.$field, empty, detail.child($field), { $workspace, $field }));
+    const result = check(dev);
+    assert.equal(check(live), result, "本番と開発で月次確定行の判定が異なります");
+    return result;
   }
   assert.ok(permits({}));
   assert.ok(permits({ adopted: "入店顧問料のみ" }));
