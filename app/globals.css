@@ -199,6 +199,22 @@ tbody tr:hover { background: #f8f9f9; }
 .tabs button.active { margin-bottom: -1px; border-color: var(--line-dark); border-bottom: 1px solid #fff; background: #fff; color: var(--navy); }
 .tabs button b { margin-left: 9px; border-radius: 9px; padding: 1px 6px; background: #dce2e5; font-size: 10px; }
 .setting-row { max-width: 620px; display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 12px; }
+.entry-plan { min-width: 0; margin: 0; padding: 10px 14px 14px; border: 1px solid var(--line-dark); display: grid; gap: 10px; }
+.entry-plan legend { padding: 0 5px; color: var(--navy); font-size: 13px; font-weight: 700; }
+.entry-plan .check-row { white-space: normal; overflow-wrap: anywhere; min-height: 32px; }
+.entry-plan .check-row input { flex-shrink: 0; }
+.entry-plan-modes, .entry-plan-totals { display: flex; flex-wrap: wrap; gap: 6px 24px; }
+.entry-plan-totals { justify-content: space-between; color: var(--navy); padding: 10px 12px; background: var(--blue-soft); }
+.entry-plan-totals strong { margin-left: 6px; }
+.entry-plan-month, .entry-plan-summary { display: grid; grid-template-columns: auto 1fr auto minmax(112px, 30%); align-items: center; gap: 4px 12px; padding: 6px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.entry-plan-month > span:first-child { color: var(--muted); font-size: 12px; }
+.entry-plan-month small { color: var(--muted); font-weight: 600; }
+.entry-plan-summary { grid-template-columns: auto 1fr auto; }
+.entry-plan [role="alert"] { color: var(--red); margin: 0; }
+@media (max-width: 560px) {
+  .entry-plan-month { grid-template-columns: auto 1fr auto; }
+  .entry-plan-month .input { grid-column: 1 / -1; }
+}
 
 .modal-backdrop { position: fixed; inset: 0; z-index: 100; padding: 28px; background: rgba(15,29,36,.58); display: grid; place-items: center; overflow-y: auto; }
 .modal { width: min(760px, 100%); max-height: calc(100vh - 56px); overflow-y: auto; border: 1px solid #9ca9af; border-radius: 3px; background: #fff; padding: 21px; box-shadow: 0 12px 40px rgba(0,0,0,.22); }

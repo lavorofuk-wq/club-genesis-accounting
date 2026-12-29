@@ -4,6 +4,7 @@ import type { User } from "firebase/auth";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountingWorkspaceData } from "@/domain/month-accounting";
 import type { CastRecord, DailyCast, DailyClosing, IntroducerRecord } from "@/domain/gms";
+import { resolveEntryPlan } from "@/domain/entry-installments";
 
 const drafts = vi.hoisted(() => new Map<string, unknown>());
 type IntroducerSelect = { value: string; onChange: (event: { target: { value: string } }) => void };
@@ -21,7 +22,7 @@ vi.mock("./update-drafts", () => ({
 }));
 vi.mock("@/lib/firebase/repository", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/firebase/repository")>(),
-  saveCast: vi.fn(async () => "saved"), cancelCastConversion: vi.fn(async () => undefined),
+  saveCast: vi.fn(async () => "saved"), convertTrialCast: vi.fn(async () => "saved"), cancelCastConversion: vi.fn(async () => undefined),
 }));
 vi.mock("./ui", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./ui")>();
@@ -53,7 +54,7 @@ vi.mock("./ui", async (importOriginal) => {
 });
 import { CommonForms } from "./common-forms";
 import { AccountingForms } from "./accounting-forms";
-import { cancelCastConversion, saveCast } from "@/lib/firebase/repository";
+import { cancelCastConversion, convertTrialCast, saveCast } from "@/lib/firebase/repository";
 
 const user = { uid: "test-user" } as User;
 const data: AccountingWorkspaceData = {
@@ -226,6 +227,234 @@ describe("体入と在籍で共有する月度紹介者", () => {
     castForm.buttons.get("編集")!();
     render(laterMember);
     expect(castForm.introducer?.value).toBe(old.id);
+  });
+});
+
+describe("分割入店顧問料の登録と編集", () => {
+  const month = "2026-12";
+  const intro: IntroducerRecord = {
+    id: "intro-a", name: "紹介者A", feeType: "none", attendanceAdvisoryEnabled: true, entryAdvisoryEnabled: true,
+    note: "", createdAt: "", updatedAt: "",
+  };
+  const other = { ...intro, id: "intro-b", name: "紹介者B" };
+  const initial = {
+    status: "active", name: "花子", legalName: "山田花子", hourlyRates: { [month]: 3000 }, hiredAt: "2026-12-31",
+    introducerId: intro.id, attendanceAdvisoryFee: 1000, entryAdvisoryFee: 0, note: "",
+  } as const;
+  const order = [month, "2027-01", "2027-02"];
+  const cast: CastRecord = {
+    ...initial, id: "cast", createdAt: "a", updatedAt: "b",
+    monthlyIntroducers: { [month]: { ...intro, attendanceAdvisoryFee: 1000, entryAdvisoryFee: 0 } },
+    entryInstallments: {
+      order, total: 100000,
+      months: Object.fromEntries(order.map((key, i) => [key, {
+        introducerId: intro.id, introducerName: intro.name, feeType: intro.feeType, amount: [30000, 0, 70000][i],
+      }])),
+    },
+  };
+  const draft = { mode: "split", total: "100000", amounts: ["30000", "0", "70000"] };
+  const render = (updates: Partial<AccountingWorkspaceData> = {}, section: "casts" | "introducers" = "casts") => {
+    castForm.buttons.clear(); castForm.submit = undefined; castForm.introducer = undefined;
+    return renderToStaticMarkup(createElement(CommonForms, {
+      section, data: { ...data, casts: [cast], introducers: [intro, other], ...updates }, user, busy: false,
+      run: async (action) => { await action(); return true; },
+    }));
+  };
+  beforeEach(() => {
+    drafts.set("common.casts.month", month);
+    drafts.set("common.casts.rate", 3000);
+  });
+
+  it("紹介料発生なしを選んでも顧問料は設定できる", () => {
+    drafts.set("common.introducers.editing", intro);
+    const html = render({}, "introducers");
+    expect(html).toContain('value="none" selected="">紹介料発生なし');
+    expect(html).toContain("選択した顧問料だけを計上します。");
+    expect(html).toContain("入店顧問料あり");
+  });
+
+  it("新規入店は紹介者と月別金額だけを送り、一括分を重複登録しない", async () => {
+    drafts.set("common.casts.editing", initial);
+    drafts.set("common.casts.entryDraft", { ...draft, amounts: ["30000", "", "70000"] });
+    expect(render()).toContain("発生しない月は0円を入力");
+    await castForm.submit!({ preventDefault() {} });
+    expect(saveCast).not.toHaveBeenCalled();
+    drafts.set("common.casts.entryDraft", draft);
+    expect(render()).toContain("2027年2月度");
+    await castForm.submit!({ preventDefault() {} });
+    const value = vi.mocked(saveCast).mock.calls[0][0];
+    expect(value).toMatchObject({ introducerId: intro.id, attendanceAdvisoryFee: 1000,
+      entryPlanEdit: { mode: "split", total: 100000, amounts: [30000, 0, 70000] } });
+    expect(value).not.toHaveProperty("entryAdvisoryFee");
+    expect(value).not.toHaveProperty("entryInstallments");
+  });
+
+  it("入店翌月の配分変更で月度紹介者や顧問料の条件を上書きしない", async () => {
+    drafts.set("common.casts.month", "2027-01");
+    render();
+    castForm.buttons.get("編集")!();
+    drafts.set("common.casts.entryDraft", { ...draft, amounts: ["30000", "1", "69999"] });
+    const html = render({ monthStates: [{ month, status: "closed", revision: 1, updatedAt: "", updatedBy: "" }] });
+    expect(html).toContain("確定済み");
+    await castForm.submit!({ preventDefault() {} });
+    const value = vi.mocked(saveCast).mock.calls[0][0];
+    expect(value.entryPlanEdit).toEqual({ mode: "split", total: 100000, amounts: [30000, 1, 69999] });
+    for (const key of ["introducerId", "attendanceAdvisoryFee", "entryAdvisoryFee", "entryInstallments"]) {
+      expect(value).not.toHaveProperty(key);
+    }
+  });
+
+  it("体入からの入店も採用月を起点に分割を登録する", async () => {
+    const trial: CastRecord = {
+      name: "花子", legalName: "山田花子", status: "trial", hourlyRates: {}, trialHourlyRate: 2500,
+      trialDate: "2026-11-30", id: "trial", note: "", createdAt: "", updatedAt: "",
+    };
+    drafts.set("common.casts.sourceTrialId", trial.id);
+    drafts.set("common.casts.editing", { ...trial, ...initial });
+    drafts.set("common.casts.month", "2026-11");
+    drafts.set("common.casts.entryDraft", draft);
+    expect(render({ casts: [trial] })).toContain("2026年12月度");
+    await castForm.submit!({ preventDefault() {} });
+    expect(saveCast).not.toHaveBeenCalled();
+    expect(convertTrialCast).toHaveBeenCalledExactlyOnceWith(trial.id, expect.objectContaining({
+      hiredAt: initial.hiredAt, introducerId: intro.id, hourlyRates: { [month]: 3000 },
+      entryPlanEdit: { mode: "split", total: 100000, amounts: [30000, 0, 70000] },
+    }), user, month);
+  });
+
+  it("全月の確定解除後は採用月で一括に戻せる", async () => {
+    drafts.set("common.casts.editing", { ...cast, entryAdvisoryFee: 75000 });
+    drafts.set("common.casts.entryDraft", { ...draft, mode: "single" });
+    drafts.set("common.casts.introducerDirty", true);
+    const monthStates = order.map(key => ({ month: key, status: "open" as const, revision: 2, currentSnapshotRevision: 1, updatedAt: "", updatedBy: "" }));
+    expect(render({ monthStates })).toContain('value="75000"');
+    await castForm.submit!({ preventDefault() {} });
+    expect(vi.mocked(saveCast).mock.calls[0][0]).toMatchObject({
+      introducerId: intro.id, entryAdvisoryFee: 75000, entryPlanEdit: { mode: "single" },
+    });
+    const single = {
+      ...cast, entryInstallments: undefined, entryAdvisoryFee: 75000,
+      monthlyIntroducers: { [month]: { ...intro, entryAdvisoryFee: 75000, attendanceAdvisoryFee: 1000 } },
+    };
+    const options = { casts: [single], monthStates };
+    render(options);
+    castForm.buttons.get("編集")!();
+    expect(render(options)).toContain('value="75000"');
+    expect(drafts.get("common.casts.entryDraft")).toBeNull();
+    drafts.set("common.casts.entryDraft", { mode: "split", total: "75000", amounts: ["50000", "25000"] });
+    render(options);
+    await castForm.submit!({ preventDefault() {} });
+    const submitted = vi.mocked(saveCast).mock.calls[1][0];
+    expect(submitted).toMatchObject({
+      introducerId: intro.id, entryPlanEdit: { mode: "split", total: 75000, amounts: [50000, 25000] },
+    });
+    expect(submitted).not.toHaveProperty("entryAdvisoryFee");
+  });
+
+  it("変更前の支払先を継続後に採用月から再配分しても、各月の支払先と新しい紹介者を維持する", async () => {
+    drafts.set("common.casts.month", "2027-01");
+    render();
+    castForm.buttons.get("編集")!();
+    render();
+    castForm.introducer!.onChange({ target: { value: other.id } });
+    drafts.set("common.casts.entryDraft", { ...draft, action: "keep" });
+    render();
+    await castForm.submit!({ preventDefault() {} });
+    const first = vi.mocked(saveCast).mock.calls[0][0];
+    expect(first.entryPlanEdit).toEqual({ mode: "split", action: "keep" });
+    const changed: CastRecord = {
+      ...cast, monthlyIntroducers: {
+        ...cast.monthlyIntroducers, "2027-01": { ...other, attendanceAdvisoryFee: 1000, entryAdvisoryFee: 0 },
+      },
+      entryInstallments: resolveEntryPlan({
+        before: cast, hiredMonth: month, selectedMonth: "2027-01", introducer: other,
+        changingIntroducer: true, edit: first.entryPlanEdit, states: {},
+      }),
+    };
+    const options = { casts: [changed] };
+    render(options);
+    castForm.buttons.get("編集")!();
+    const html = render(options);
+    expect(castForm.introducer?.value).toBe(other.id);
+    expect(html).toContain("2027年1月度<small>　紹介者A</small>");
+    drafts.set("common.casts.editing", null);
+    drafts.set("common.casts.month", month);
+    render(options);
+    castForm.buttons.get("編集")!();
+    drafts.set("common.casts.entryDraft", { ...draft, amounts: ["40000", "10000", "50000"] });
+    render(options);
+    expect(castForm.introducer?.value).toBe(intro.id);
+    await castForm.submit!({ preventDefault() {} });
+    const second = vi.mocked(saveCast).mock.calls[1][0];
+    expect(second).not.toHaveProperty("introducerId");
+    expect(second.monthlyIntroducers).toEqual(changed.monthlyIntroducers);
+    const updated = resolveEntryPlan({
+      before: changed, hiredMonth: month, selectedMonth: month, introducer: intro,
+      changingIntroducer: false, edit: second.entryPlanEdit, states: {},
+    });
+    expect(order.map(key => updated?.months[key].introducerId)).toEqual([intro.id, intro.id, intro.id]);
+    expect(order.map(key => updated?.months[key].amount)).toEqual([40000, 10000, 50000]);
+  });
+
+  it.each(["2027-01", "2027-02", "2027-03"])("歩合のみ変更した紹介者の削除警告に月度設定（%s）が含まれ、元の分割額は含まれない", (key) => {
+    const confirm = vi.fn(() => false);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-31T15:01:00Z")); // 日本時間2月1日
+    vi.stubGlobal("window", { confirm });
+    try {
+      render({
+        introducers: [intro, other], casts: [{ ...cast, monthlyIntroducers: { ...cast.monthlyIntroducers,
+          [key]: { ...other, attendanceAdvisoryFee: 500, entryAdvisoryFee: 0 },
+        } }],
+      }, "introducers");
+      castForm.buttons.get("削除")!();
+    } finally { vi.unstubAllGlobals(); vi.useRealTimers(); }
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("紹介者B"));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("花子（在籍）"));
+    expect(confirm).not.toHaveBeenCalledWith(expect.stringContaining("取消合計"));
+  });
+
+  it("紹介者削除時は歩合を別の紹介者へ移した後の分割も警告し、確定済み月を除く", () => {
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("window", { confirm });
+    try {
+      render({
+        introducers: [other, intro], casts: [{ ...cast, introducerId: other.id }],
+        monthStates: [{ month, status: "closed", revision: 1, updatedAt: "", updatedBy: "" }],
+      }, "introducers");
+      castForm.buttons.get("削除")!();
+    } finally { vi.unstubAllGlobals(); }
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("花子（在籍）"));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("2027年1月度　紹介者A　￥0"));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("取消合計 ￥70,000"));
+  });
+
+  it("残額の扱いを選ぶまで紹介者の変更を保存できない", async () => {
+    drafts.set("common.casts.month", "2027-01");
+    render();
+    castForm.buttons.get("編集")!();
+    render();
+    castForm.introducer!.onChange({ target: { value: other.id } });
+    expect(render()).toContain("紹介者Bへ引き継ぐ");
+    await castForm.submit!({ preventDefault() {} });
+    expect(saveCast).not.toHaveBeenCalled();
+    drafts.set("common.casts.entryDraft", { ...draft, action: "transfer" });
+    render();
+    await castForm.submit!({ preventDefault() {} });
+    expect(vi.mocked(saveCast).mock.calls[0][0]).toMatchObject({
+      introducerId: other.id, entryPlanEdit: { mode: "split", action: "transfer" },
+    });
+  });
+
+  it("分割中は採用月の移動だけを止め、同月内の変更は受け付ける", async () => {
+    drafts.set("common.casts.editing", { ...cast, hiredAt: "2026-11-30" });
+    expect(render()).toContain("採用月を変更できません");
+    await castForm.submit!({ preventDefault() {} });
+    expect(saveCast).not.toHaveBeenCalled();
+    drafts.set("common.casts.editing", { ...cast, hiredAt: "2026-12-10" });
+    render();
+    await castForm.submit!({ preventDefault() {} });
+    expect(vi.mocked(saveCast).mock.calls[0][0].hiredAt).toEqual("2026-12-10");
   });
 });
 

@@ -61,7 +61,8 @@ import { staffMonthlyRates } from "@/domain/staff-rates";
 import { normalizeDailyEmployeePayments } from "@/domain/employee-payments";
 import { validateAccountingExpenseInputs, validateConsumptionTaxRate } from "@/domain/accounting-expenses";
 import { castAccountingAttendanceSources, castAccountingInputTotals, normalizeCastAccountingInputs } from "@/domain/cast-accounting-inputs";
-import { castHasApprovedRegularWork, castHasApprovedWork, isCastMonth } from "@/domain/cast-monthly";
+import { castHasApprovedRegularWork, castHasApprovedWork, castIntroducerOverrideForMonth, isCastMonth } from "@/domain/cast-monthly";
+import { castsForIntroducerDeletion, resolveEntryPlan, setDepartureOnPlan, type EntryPlanEdit, type PlanStates } from "@/domain/entry-installments";
 import { hasTrialDay, latestTrialDate, trialRateOnDate } from "@/domain/trial-days";
 import { newTrialId, trialConflict } from "@/domain/trial-registration";
 import { buildCastSalesRankingRoster, normalizeCastSalesRankingRoster } from "@/domain/cast-sales-ranking";
@@ -238,18 +239,31 @@ async function acquireIntroducerDeletionLock(introducerId: string, user: User): 
     acquiredAtMs: serverOrderTimestamp(),
     expiresAt: serverClock.milliseconds + INTRODUCER_DELETION_LOCK_TTL_MS,
   };
-  const result = await runReadyTransaction(rootRef(`introducerDeletionLocks/${introducerId}`), (current) => {
+  const lockRef = rootRef(`introducerDeletionLocks/${introducerId}`);
+  const result = await runReadyTransaction(lockRef, (current) => {
     const existing = current as IntroducerDeletionLock | null;
     if (existing && Number(existing.expiresAt || 0) > serverClock.milliseconds) {
       throw new Error("この紹介者は別の端末で削除確認中です。少し待ってから最新データを読み込んでください。");
     }
     return pendingLock;
   }, { applyLocally: false });
-  const stored = result.snapshot.val() as IntroducerDeletionLock | null;
-  if (!result.committed || !stored || !Number.isSafeInteger(stored.acquiredAtMs)) {
-    throw new Error("紹介者削除のサーバー時刻を確定できませんでした。通信状態を確認してからやり直してください。");
+  const lockError = "紹介者削除のサーバー時刻と操作権を確認できませんでした。最新データを読み込んでやり直してください。";
+  if (!result.committed) throw new Error(lockError);
+  try {
+    // transaction の snapshot に含まれる serverTimestamp は端末での推定値。
+    // 削除月と削除記録には、Firebase の検証に使うロックの確定値を使用する。
+    const [snapshot, clock] = await Promise.all([get(lockRef), firebaseServerNow()]);
+    const stored = snapshot.val() as IntroducerDeletionLock | null;
+    if (!stored || stored.token !== pendingLock.token || stored.owner !== pendingLock.owner
+      || !Number.isSafeInteger(stored.acquiredAtMs) || stored.acquiredAtMs <= 0
+      || stored.expiresAt !== pendingLock.expiresAt || stored.expiresAt <= stored.acquiredAtMs
+      || stored.expiresAt <= clock.milliseconds) throw new Error(lockError);
+    return stored;
+  } catch (error) {
+    // 別端末のロックに変わっていれば解除しない。
+    await releaseIntroducerDeletionLock(introducerId, pendingLock).catch(() => undefined);
+    throw error;
   }
-  return stored;
 }
 
 async function releaseIntroducerDeletionLock(introducerId: string, lock: IntroducerDeletionLock) {
@@ -968,6 +982,7 @@ async function prepareEntryEventPlan(
   user: User,
   selectedMonth?: string,
 ): Promise<EntryEventPlan> {
+  if (next.entryInstallments && (!before || before.entryInstallments)) return {};
   const financialFieldsUnchanged = Boolean(before
     && entryEventFinancialFields(before) === entryEventFinancialFields(next));
   const [eventsSnapshot, statesSnapshot] = await Promise.all([
@@ -980,6 +995,15 @@ async function prepareEntryEventPlan(
     const event = rows?.[next.id];
     return event ? [{ month, event }] : [];
   });
+  if (next.entryInstallments) {
+    // 一括から分割へ変更する場合だけ、旧イベントもキャストと同じ更新で取り消す。
+    const plan: EntryEventPlan = {};
+    for (const { month } of existing) {
+      if (states[month] && states[month].status !== "open") throw new Error(`${month}月度の入店顧問料は確定済みまたは確定処理中です。`);
+      plan[`introducerEntryEvents/${month}/${next.id}`] = null;
+    }
+    return plan;
+  }
   const desiredMonth = validDate(next.hiredAt) ? next.hiredAt!.slice(0, 7) : "";
   const operationMonth = Number.isFinite(Date.parse(next.updatedAt || ""))
     ? japanMonthFromTimestamp(next.updatedAt)
@@ -1500,8 +1524,29 @@ export async function updateTrialDay(
   }
 }
 
+async function entryPlanStates(): Promise<PlanStates> {
+  return (await get(rootRef("accountingMonthStates"))).val() ?? {};
+}
+
+async function prepareCastInstallments(
+  before: CastRecord | null, edit: EntryPlanEdit | undefined, hiredMonth: string | undefined,
+  month: string | undefined, introducer: IntroducerRecord | null, selectsIntroducer: boolean,
+) {
+  if (!before?.entryInstallments && (!edit || edit.mode === "single")) return undefined;
+  if (!hiredMonth || !month || !isCastMonth(month)) throw new Error("入店顧問料の対象月を指定してください。");
+  const [states, masters] = await Promise.all([
+    entryPlanStates(), before?.entryInstallments ? get(rootRef("introducers")) : null,
+  ]);
+  const payees = masters ? new Set(Object.keys(masters.val() ?? {})) : undefined;
+  const previous = castIntroducerOverrideForMonth(before ?? undefined, month);
+  const priorId = previous === false ? undefined : previous?.id ?? before?.introducerId;
+  const currentId = priorId && payees?.has(priorId) ? priorId : undefined;
+  const changingIntroducer = Boolean(before?.entryInstallments && selectsIntroducer && currentId !== introducer?.id);
+  return resolveEntryPlan({ before, edit, hiredMonth, selectedMonth: month, introducer, changingIntroducer, states, payees });
+}
+
 export async function saveCast(
-  value: Partial<CastRecord> & Pick<CastRecord, "name" | "legalName" | "status">,
+  value: Partial<CastRecord> & Pick<CastRecord, "name" | "legalName" | "status"> & { entryPlanEdit?: EntryPlanEdit },
   user: User,
   month?: string,
   storeDate?: string,
@@ -1559,6 +1604,10 @@ export async function saveCast(
     throw new Error("選択された紹介者データが見つかりません。紹介者を選び直してください。");
   }
   const selectedFees = normalizeCastAdvisoryFees(value, before, selectedId, selectedIntroducer);
+  const { entryPlanEdit, entryInstallments: _rawPlan, ...record } = value;
+  if (value.status === "trial" && entryPlanEdit?.mode === "split") throw new Error("体入中は入店顧問料を設定できません。");
+  const entryInstallments = await prepareCastInstallments(before, entryPlanEdit, hiredMonth, month, selectedIntroducer, selectsIntroducer);
+  if (entryInstallments) selectedFees.entryAdvisoryFee = 0;
   const monthlyIntroducers = month && selectsIntroducer
     ? {
       ...before?.monthlyIntroducers,
@@ -1584,12 +1633,13 @@ export async function saveCast(
   const introducer = updatesLegacyIntroducer ? selectedIntroducer
     : selectedId === before?.introducerId ? selectedIntroducer : await loadIntroducer(before?.introducerId);
   const proposed = clean({
-    ...withoutInternalFields(before || {}), ...withoutInternalFields(value), id, name, legalName, hourlyRates, introducerId,
+    ...withoutInternalFields(before || {}), ...withoutInternalFields(record), id, name, legalName, hourlyRates, introducerId,
     trialHourlyRate: before?.status === "trial" ? before.trialHourlyRate : requestedTrialRate,
     trialHourlyRates, trialDailyRates: before?.trialDailyRates, trialMonthKey: trialMonthKey(before, value), monthlyIntroducers,
-    ...advisoryFees,
+    ...advisoryFees, entryInstallments,
+    entryAdvisoryFee: entryInstallments ? 0 : advisoryFees.entryAdvisoryFee,
     note: value.note ?? "",
-    createdAt: before?.createdAt || timestamp, updatedAt: timestamp,
+    createdAt: before?.createdAt || timestamp, updatedAt: nextEventTimestamp(timestamp, before?.updatedAt),
     previousUpdatedAt: before?.updatedAt,
   }) as CastRecord;
   const entryEventPlan = await prepareEntryEventPlan(before, proposed, introducer, user, month);
@@ -1653,7 +1703,7 @@ export async function saveCast(
 
 export async function convertTrialCast(
   trialId: string,
-  value: Partial<CastRecord> & Pick<CastRecord, "hiredAt">,
+  value: Partial<CastRecord> & Pick<CastRecord, "hiredAt"> & { entryPlanEdit?: EntryPlanEdit },
   user: User,
   month?: string,
 ) {
@@ -1669,7 +1719,7 @@ export async function convertTrialCast(
   if (initialTrial.convertedToCastId) throw new Error("この体入キャストはすでに在籍登録されています。");
   assertConversionUnlocked(initialTrial);
   assertFresh(initialTrial, value.updatedAt);
-  const incoming = withoutInternalFields(value);
+  const { entryPlanEdit, entryInstallments: _rawPlan, ...incoming } = withoutInternalFields(value);
   const name = String(incoming.name || initialTrial.name || "").trim();
   if (!name) throw new Error("キャスト名を入力してください。");
   const legalName = String(incoming.legalName || initialTrial.legalName || "").trim();
@@ -1704,12 +1754,14 @@ export async function convertTrialCast(
     const introducerId = String(Object.hasOwn(incoming, "introducerId") ? incoming.introducerId || "" : trial.introducerId || "").trim() || undefined;
     const introducer = await loadIntroducer(introducerId);
     const advisoryFees = normalizeCastAdvisoryFees({ ...incoming, status: "active" }, trial, introducerId, introducer);
+    const entryInstallments = await prepareCastInstallments(null, entryPlanEdit, hiredMonth, month, introducer, true);
+    if (entryInstallments) advisoryFees.entryAdvisoryFee = 0;
     const monthlyIntroducers = month ? {
       [month]: introducer ? introducerTermsSnapshot(advisoryFees, introducer) : false as const,
     } : undefined;
     const proposed = clean({
       ...withoutInternalFields(trial), ...incoming, id: activeId, name, legalName, status: "active",
-      hourlyRates: incoming.hourlyRates || {}, introducerId, ...advisoryFees,
+      hourlyRates: incoming.hourlyRates || {}, introducerId, ...advisoryFees, entryInstallments,
       trialHourlyRates: undefined, trialDailyRates: undefined, trialMonthKey: undefined, monthlyIntroducers,
       convertedFromTrialId: trialId, convertedToCastId: undefined, departedAt: undefined,
       createdAt: timestamp, updatedAt: timestamp, previousUpdatedAt: undefined,
@@ -1814,7 +1866,7 @@ export async function cancelCastConversion(activeId: string, expectedUpdatedAt: 
       const roster = normalizeCastSalesRankingRoster(snapshot.val());
       return roster?.entries.some((entry) => entry.id === activeId) ? [key] : [];
     }));
-    const lockedMonths = [...new Set([month, ...eventMonths, ...rosterMonths.flat()])]
+    const lockedMonths = [...new Set([month, ...eventMonths, ...rosterMonths.flat(), ...(active.entryInstallments?.order ?? [])])]
       .filter((key) => states[key] && states[key].status !== "open").sort();
     if (lockedMonths.length) {
       throw new Error(`${lockedMonths.map((key) => key + "月度").join("、")}は月次確定処理中または確定済みです。先に月次確定を解除してください。`);
@@ -1865,6 +1917,7 @@ export async function departCast(id: string, date: string, expectedUpdatedAt: st
     if (castHasApprovedWork(closings, asArray<CastRecord>(casts.val()), month, id)) {
       throw new Error(`${month}月度には承認済みの勤務実績があるため、退店登録できません。`);
     }
+    const states = casts.val()?.[id]?.entryInstallments ? await entryPlanStates() : {};
     const result = await runReadyTransaction(rootRef(`casts/${id}`), (current) => {
       const existing = current as (CastRecord & ConversionLockCarrier) | null;
       if (!existing || existing.status !== "active" || existing.deletedAt) throw new Error("在籍キャストが見つかりません。最新データを読み込んでください。");
@@ -1873,6 +1926,7 @@ export async function departCast(id: string, date: string, expectedUpdatedAt: st
       if (existing.hiredAt && date < existing.hiredAt) throw new Error("退店日は採用日以降にしてください。");
       return clean({
         ...withoutInternalFields(existing), status: "departed", departedAt: date, departureLockToken: token,
+        entryInstallments: existing.entryInstallments && setDepartureOnPlan(existing.entryInstallments, month, states),
         previousUpdatedAt: existing.updatedAt, updatedAt: nextEventTimestamp(clock.timestamp, existing.updatedAt),
       });
     }, { applyLocally: false });
@@ -1892,6 +1946,7 @@ export async function restoreCast(id: string, expectedUpdatedAt: string, user: U
   const target = targetSnapshot.val() as CastRecord | null;
   if (!target || target.status !== "departed") throw new Error("退店キャストが見つかりません。");
   assertFresh(target, expectedUpdatedAt);
+  const states = target.entryInstallments ? await entryPlanStates() : {};
   if (asArray<CastRecord & { deletedAt?: string }>(allSnapshot.val()).some((row) => !row.deletedAt && row.id !== id && row.status === "active" && String(row.name || "").trim() === String(target.name || "").trim())) {
     throw new Error("同じキャスト名の在籍キャストがいるため、退店取消できません。");
   }
@@ -1908,7 +1963,8 @@ export async function restoreCast(id: string, expectedUpdatedAt: string, user: U
       if (!existing || existing.status !== "departed") throw new Error("退店キャストが更新されています。最新データを読み込んでください。");
       assertConversionUnlocked(existing as CastRecord & ConversionLockCarrier);
       assertFresh(existing, expectedUpdatedAt);
-      const restored = { ...withoutInternalFields(existing), status: "active" as const, previousUpdatedAt: existing.updatedAt, updatedAt: timestamp };
+      const restored = { ...withoutInternalFields(existing), status: "active" as const, previousUpdatedAt: existing.updatedAt, updatedAt: nextEventTimestamp(timestamp, existing.updatedAt) };
+      if (existing.entryInstallments) restored.entryInstallments = setDepartureOnPlan(existing.entryInstallments, undefined, states);
       delete restored.departedAt;
       delete restored.departureLockToken;
       return restored;
@@ -2178,11 +2234,13 @@ export async function deleteIntroducer(
     if (!existing) return;
     assertFresh(existing, expectedUpdatedAt);
     const allCasts = asArray<CastRecord>(castsSnapshot.val());
-    const linkedCasts = allCasts.filter((cast) => !cast.deletedAt && cast.introducerId === id);
-    if (introducerDeletionLinkedCastSignature(linkedCasts) !== introducerDeletionLinkedCastSignature(expectedLinkedCasts)) {
+    const affected = castsForIntroducerDeletion(allCasts, id, deletionMonth);
+    if (introducerDeletionLinkedCastSignature(affected) !== introducerDeletionLinkedCastSignature(expectedLinkedCasts)) {
       throw new Error("紐づくキャストが更新されています。最新データを読み込み、対象者を確認してから紹介者を削除してください。");
     }
 
+    // 旧形式の削除イベントは従来の直接紐付けだけに記録。月度設定は紹介者ID別の削除記録を参照する。
+    const linkedCasts = allCasts.filter((cast) => !cast.deletedAt && cast.introducerId === id);
     const events = (eventsSnapshot.val() || {}) as Record<string, Record<string, IntroducerEntryEvent>>;
     const states = (statesSnapshot.val() || {}) as Record<string, AccountingMonthState>;
     const eventPlan: EntryEventPlan = {};

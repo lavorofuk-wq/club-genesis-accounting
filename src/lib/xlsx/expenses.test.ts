@@ -268,6 +268,26 @@ describe("見本形式の月次経費XLSX", () => {
     expect(unmergedCells(sheet).some((cell) => String(cell.value || "").includes("キャスト"))).toBe(false);
   });
 
+  it("同じキャストの歩合・入店顧問料が別の支払先でも分割当月分だけを計上する", () => {
+    const data = input();
+    const first = data.results.introducerPayments[0];
+    Object.assign(first, { entryAdvisory: 0, entryAdvisoryEnabled: false, attendanceAdvisoryEnabled: true, advisory: 11, total: 4411 });
+    data.results.introducerPayments.push({
+      ...first, id: "intro-2_cast-1", introducerId: "intro-2", introducer: "紹介者B",
+      feeType: "none", salesFee: 0, grossFee: 0, salesBase: 0, grossBase: 0, adopted: "入店顧問料のみ",
+      attendanceAdvisoryEnabled: false, attendanceAdvisory: 0, entryAdvisoryEnabled: true, entryAdvisory: 30000,
+      entryInstallment: { total: 100000, remaining: 70000, index: 1, count: 3 }, advisory: 30000, total: 30000,
+    });
+    refresh(data);
+    const sheet = createMonthlyExpenseWorkbook(data, "未確定").worksheets[0];
+    expect(sheet.getCell("L37").value).toBe("紹介者A");
+    expect(sheet.getCell("N37").value).toBe("紹介者B");
+    expect([value(sheet, "M37"), value(sheet, "O37")]).toEqual([4411, 30000]);
+    expect(value(sheet, "M36")).toBe(4400);
+    expect(value(sheet, "O36")).toBe(30011);
+    expect(value(sheet, "P45")).toBe(data.results.balance.totalCosts);
+  });
+
   it("同名でも紹介者IDが異なる登録は混ぜない", () => {
     const data = input();
     const first = data.results.introducerPayments[0];
