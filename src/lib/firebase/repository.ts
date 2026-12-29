@@ -239,18 +239,31 @@ async function acquireIntroducerDeletionLock(introducerId: string, user: User): 
     acquiredAtMs: serverOrderTimestamp(),
     expiresAt: serverClock.milliseconds + INTRODUCER_DELETION_LOCK_TTL_MS,
   };
-  const result = await runReadyTransaction(rootRef(`introducerDeletionLocks/${introducerId}`), (current) => {
+  const lockRef = rootRef(`introducerDeletionLocks/${introducerId}`);
+  const result = await runReadyTransaction(lockRef, (current) => {
     const existing = current as IntroducerDeletionLock | null;
     if (existing && Number(existing.expiresAt || 0) > serverClock.milliseconds) {
       throw new Error("この紹介者は別の端末で削除確認中です。少し待ってから最新データを読み込んでください。");
     }
     return pendingLock;
   }, { applyLocally: false });
-  const stored = result.snapshot.val() as IntroducerDeletionLock | null;
-  if (!result.committed || !stored || !Number.isSafeInteger(stored.acquiredAtMs)) {
-    throw new Error("紹介者削除のサーバー時刻を確定できませんでした。通信状態を確認してからやり直してください。");
+  const lockError = "紹介者削除のサーバー時刻と操作権を確認できませんでした。最新データを読み込んでやり直してください。";
+  if (!result.committed) throw new Error(lockError);
+  try {
+    // transaction の snapshot に含まれる serverTimestamp は端末での推定値。
+    // 削除月と削除記録には、Firebase の検証に使うロックの確定値を使用する。
+    const [snapshot, clock] = await Promise.all([get(lockRef), firebaseServerNow()]);
+    const stored = snapshot.val() as IntroducerDeletionLock | null;
+    if (!stored || stored.token !== pendingLock.token || stored.owner !== pendingLock.owner
+      || !Number.isSafeInteger(stored.acquiredAtMs) || stored.acquiredAtMs <= 0
+      || stored.expiresAt !== pendingLock.expiresAt || stored.expiresAt <= stored.acquiredAtMs
+      || stored.expiresAt <= clock.milliseconds) throw new Error(lockError);
+    return stored;
+  } catch (error) {
+    // 別端末のロックに変わっていれば解除しない。
+    await releaseIntroducerDeletionLock(introducerId, pendingLock).catch(() => undefined);
+    throw error;
   }
-  return stored;
 }
 
 async function releaseIntroducerDeletionLock(introducerId: string, lock: IntroducerDeletionLock) {

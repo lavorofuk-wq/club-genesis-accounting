@@ -236,6 +236,64 @@ function existingNameClaimPath() {
   return "castNameClaims/" + Object.keys(memory.root.castNameClaims as Record<string, unknown>)[0]!;
 }
 
+describe("紹介者の削除時刻と操作権の照合", () => {
+  const lockPath = "introducerDeletionLocks/" + intro.id;
+  const commitPath = "introducerDeletionCommits/" + intro.id;
+  const remove = () => deleteIntroducer(intro.id, initialTime, [trial], user);
+  function simulateLock(changes: Record<string, unknown>) {
+    memory.transaction.mockImplementationOnce(async (reference: { path: string }, apply: (value: null) => object) => {
+      expect(reference.path).toBe(lockPath);
+      const estimated = apply(null);
+      memory.write(reference.path, { ...estimated, ...changes });
+      return { committed: true, snapshot: { val: () => estimated } };
+    });
+  }
+
+  it.each([-127, 6])("トランザクションの推定値と保存時刻が%sミリ秒違っても保存時刻で履歴を作る", async diff => {
+    const acquiredAtMs = Date.now() + diff;
+    simulateLock({ acquiredAtMs });
+    await remove();
+    expect(memory.read(commitPath)).toMatchObject({
+      deletedAtMs: acquiredAtMs, completedAt: new Date(acquiredAtMs).toISOString(), linkedCastIds: { [trial.id]: true },
+    });
+    expect(memory.read("introducers/" + intro.id)).toBeNull();
+    expect(memory.read(lockPath)).toBeNull();
+  });
+
+  it.each([{ token: "other-token" }, { owner: "other-user" }])("別操作のロック %j なら削除と解除をしない", async other => {
+    simulateLock(other);
+    await expect(remove()).rejects.toThrow("操作権");
+    expect(memory.read(commitPath)).toBeNull();
+    expect(memory.read("introducers/" + intro.id)).toEqual(intro);
+    expect(memory.read(lockPath)).toMatchObject(other);
+  });
+
+  it.each([{ acquiredAtMs: null }, { expiresAt: initialTime }, { acquiredAtMs: 0 }])("無効なロック %j は自分の分だけ解放する", async changes => {
+    simulateLock(changes);
+    await expect(remove()).rejects.toThrow("サーバー時刻");
+    expect(memory.read(lockPath)).toBeNull();
+    expect(memory.read(commitPath)).toBeNull();
+    expect(memory.read("introducers/" + intro.id)).toEqual(intro);
+  });
+
+  it("ロックの再読込に失敗した場合は削除せず再試行できる", async () => {
+    simulateLock({ acquiredAtMs: Date.now() });
+    const read = memory.snapshot;
+    const spy = vi.spyOn(memory, "snapshot").mockImplementation(path => {
+      if (path === lockPath) throw new Error("再読込エラー");
+      return read(path);
+    });
+    try {
+      await expect(remove()).rejects.toThrow("再読込エラー");
+    } finally { spy.mockRestore(); }
+    expect(memory.read(lockPath)).toBeNull();
+    expect(memory.read(commitPath)).toBeNull();
+    expect(memory.read("introducers/" + intro.id)).toEqual(intro);
+    await remove();
+    expect(memory.read(commitPath)).toMatchObject({ introducerId: intro.id });
+  });
+});
+
 describe("入店顧問料の分割登録", () => {
   const split = { mode: "split" as const, total: 90000, amounts: [20000, 0, 70000] };
   const register = () => saveCast({ ...activeRegistration, introducerId: intro.id,
